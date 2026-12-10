@@ -1,8 +1,10 @@
 """Training loop shared by the 3D trainers (FlowBench LDC, elastostatics).
 
 AdamW + cosine annealing, relative-L1 objective, gradient clipping, early
-stopping on validation relative L1. Checkpoints drop fitted PCA buffers, which
-are refit from the stored pca.npz on reload.
+stopping on validation relative L1. Each history record carries the
+training-pass time ``train_pass_s`` (``protocol_timing.EpochClock``) and the
+full epoch time including metric passes ``epoch_time_s``. Checkpoints drop
+fitted basis buffers, which are rebuilt from the stored basis file on reload.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+from AMOR.training.protocol_timing import EpochClock
 from AMOR.training.torch_utils import (
     clone_state_dict,
     get_model_state_dict,
@@ -124,9 +127,11 @@ def train_model(
         with open(epoch_log_path, "w") as f:
             f.write(json.dumps({"event": "training_start", "time": time.time()}) + "\n")
 
+    clock = EpochClock(device)
     for epoch in range(hyperparams["epochs"]):
         epoch_start = time.time()
         model.train()
+        clock.start()
         train_loss = 0.0
         n_train = 0
         probe_batches = int(hyperparams.get("probe_batches") or 0)
@@ -154,6 +159,7 @@ def train_model(
                     peak = torch.cuda.max_memory_allocated() / (1024 ** 3)
                     print(f"PROBE batches={n_probe} peak_alloc_gib={peak:.2f}", flush=True)
                 return 0.0, 0, history, time.time() - train_start
+        train_pass_s = clock.stop()
         scheduler.step()
         train_loss /= max(n_train, 1)
 
@@ -223,6 +229,7 @@ def train_model(
             "val_rel_l1": float(val_rel_l1),
             "val_rel_l2": float(val_rel_l2),
             "lr": float(lr),
+            "train_pass_s": float(train_pass_s),
             "epoch_time_s": float(time.time() - epoch_start),
             "elapsed_s": float(time.time() - train_start),
             "best_val_rel_l1": float(best_val_rel_l1),

@@ -1,9 +1,10 @@
 """Kolmogorov flow dataset: trajectory snapshots as consecutive (y_k, y_{k+1}) pairs.
 
 The raw array is (num_trajectories, num_timesteps, H, W). Pairs are laid out in
-trajectory-major order and then split sequentially, the same 70/20/remainder
-rule as nonlinear diffusion and Helmholtz. The weight seed does not enter.
-Both fields are z-scored with one scalar mean and std from the training split.
+trajectory-major order, permuted with the fixed seed ``KOLMOGOROV_SPLIT_SEED``
+(42) and split 70/20/remainder (``AMOR.data.splits.seeded_split``). The split
+does not depend on the run seed. Both fields are z-scored with one scalar mean
+and std from the training split.
 """
 
 from __future__ import annotations
@@ -25,11 +26,13 @@ DEFAULT_DATA_PATHS = {
 }
 
 
-def load_kolmogorov_dataset(data_path, return_norm_stats=False, seed: int = 42):
-    """Load pairs in trajectory-major order and split them sequentially.
+KOLMOGOROV_SPLIT_SEED = 42
 
-    ``seed`` permutes pairs before the 70/20/remainder split. Normalization is
-    fit on that seed's training pairs.
+
+def load_kolmogorov_dataset(data_path, return_norm_stats=False, split_seed: int = KOLMOGOROV_SPLIT_SEED):
+    """Load pairs in trajectory-major order; permute with ``split_seed`` and split 70/20/remainder.
+
+    Normalization is fit on the training pairs of that split.
     """
     print(f"Loading dataset from {data_path}...")
     data = np.load(data_path, mmap_mode='r')
@@ -83,12 +86,12 @@ def load_kolmogorov_dataset(data_path, return_norm_stats=False, seed: int = 42):
     from AMOR.data.splits import seeded_split
 
     n = len(X)
-    train_idx, val_idx, test_idx = seeded_split(n, seed)
+    train_idx, val_idx, test_idx = seeded_split(n, split_seed)
     X_train, Y_train = X[train_idx], Y[train_idx]
     X_val, Y_val = X[val_idx], Y[val_idx]
     X_test, Y_test = X[test_idx], Y[test_idx]
 
-    print(f"\nTrain/val/test split (seed {seed}, 70%/20%/remainder):")
+    print(f"\nTrain/val/test split (pair permutation seed {split_seed}, 70%/20%/remainder):")
     print(f"  Training samples: {len(X_train)}")
     print(f"  Validation samples: {len(X_val)}")
     print(f"  Test samples: {len(X_test)}")

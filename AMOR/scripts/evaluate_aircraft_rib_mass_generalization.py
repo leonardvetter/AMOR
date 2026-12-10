@@ -76,7 +76,7 @@ def _fill_training_norm(ckpt: dict, coarse_path: str) -> None:
     x = e[:, None, :]
     y = np.transpose(u, (0, 2, 1)).astype(np.float32)
     s = x.shape[0]
-    seed = int(ckpt.get("seed", 42))
+    seed = int(ckpt.get("split_seed", ckpt.get("seed", 42)))
     train_frac = float(ckpt.get("train_frac", 0.7))
     val_frac = float(ckpt.get("val_frac", 0.2))
     rng = np.random.default_rng(seed)
@@ -518,7 +518,7 @@ def main() -> None:
     p.add_argument("--use_solve_ok_only", action="store_true")
     p.add_argument("--device", default="cpu")
     p.add_argument("--batch_size", type=int, default=8)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seed", type=int, default=42, help="refit: PCA random_state")
     p.add_argument("--n_probe", type=int, default=64)
     p.add_argument(
         "--dual_encoder",

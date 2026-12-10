@@ -3,8 +3,8 @@
 Fit PCA + train-split normalization for bcfield rib (same path as training).
 
 Methodology matches train_amor_aircraft_rib.py --dataset bcfield:
-  build_field_tensors -> split(seed,70/20/10) -> normalize(train) ->
-  PCAReducerMultiChannel(svd_solver=randomized, random_state=seed).fit(xtr4, ytr4)
+  build_field_tensors -> split(split_seed,70/20/10) -> normalize(train) ->
+  PCAReducerMultiChannel(svd_solver=randomized, random_state=split_seed).fit(xtr4, ytr4)
 
 Saves one NPZ bundle (PCA bases, norm stats, FiLM norm scalars, mesh shape).
 """
@@ -37,7 +37,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--data_path", type=str, required=True)
     p.add_argument("--out_npz", type=str, required=True)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--split_seed", type=int, default=42)
     p.add_argument("--train_frac", type=float, default=0.7)
     p.add_argument("--val_frac", type=float, default=0.2)
     p.add_argument("--use_solve_ok_only", action="store_true")
@@ -64,7 +64,7 @@ def main() -> None:
         flush=True,
     )
 
-    tr_idx, va_idx, te_idx = split_indices(n_use, args.seed, args.train_frac, args.val_frac)
+    tr_idx, va_idx, te_idx = split_indices(n_use, args.split_seed, args.train_frac, args.val_frac)
     xn, yn, stats = normalize_per_channel(x, y, tr_idx)
 
     nu_mu, nu_std = float(nu[tr_idx].mean()), float(nu[tr_idx].std() + 1e-8)
@@ -83,7 +83,7 @@ def main() -> None:
         f"n_components_out={args.n_components_out}",
         flush=True,
     )
-    rb = PCAReducerMultiChannel(svd_solver="randomized", random_state=args.seed).fit(
+    rb = PCAReducerMultiChannel(svd_solver="randomized", random_state=args.split_seed).fit(
         xtr4,
         ytr4,
         n_components_in=args.n_components_in,
@@ -99,8 +99,8 @@ def main() -> None:
     meta = {
         "data_path": os.path.abspath(args.data_path),
         "svd_solver": "randomized",
-        "random_state": args.seed,
-        "seed": args.seed,
+        "random_state": args.split_seed,
+        "seed": args.split_seed,
         "train_frac": args.train_frac,
         "val_frac": args.val_frac,
         "n_train": int(len(tr_idx)),

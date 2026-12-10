@@ -3,13 +3,20 @@
 Train FNO or AMOR on FlowBench 3D LDC — field-to-field steady NS surrogate.
 
 Mapping (same 128^3 grid):
-    X (2 ch): Re/BC field + geometry ID field  ->  Y (4 ch): u, v, w, p
+    X (2 ch): geometry field, Reynolds-number field  ->  Y (4 ch): u, v, w, p
 
-Training matches repo standard (Helmholtz / nonlinear diffusion):
-    AdamW lr=2e-3, weight_decay=1e-4, CosineAnnealingLR T_max=epochs,
-    L1 train loss, grad clip 3.0, early stopping patience 20.
+Training matches the 2D trainers: AdamW lr=2e-3, weight_decay=1e-4,
+CosineAnnealingLR T_max=epochs, relative L1 loss, grad clip 3.0, early
+stopping patience 50 on validation relative L1.
 
-Split: by geometry ID (no leakage across Re cases of same geometry).
+Split: whole geometries (distinct channel-0 fields, 100 in total) are assigned
+70/20/10 to train/val/test by a permutation with ``--split-seed`` (default 42),
+independent of the run seed. Normalization statistics (per channel, train
+split) and the AMOR bases are fit on the train split; the bases (PCA,
+Laplacian offsets) on the normalized fields. Batch order uses
+``AMOR.data.splits.DATA_SEED``; ``--seed`` sets the weight initialization.
+Both models run in eager mode without block checkpointing unless
+``--block-checkpoint`` is given; timings follow ``AMOR.training.protocol_timing``.
 
 Usage:
     python train_flowbench_ldc3d_single.py --model FNO
@@ -20,7 +27,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import copy
 import gc
 import json
 import os
@@ -33,11 +39,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
-from torch.optim.lr_scheduler import CosineAnnealingLR
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PKG_ROOT = os.path.dirname(SCRIPT_DIR)
-sys.path.insert(0, os.path.dirname(PKG_ROOT))
 
 from AMOR.models.amor import AMOR
 from AMOR.models.PCAReducerVolume import (
@@ -45,31 +46,25 @@ from AMOR.models.PCAReducerVolume import (
     fit_volume_laplacian_basis,
 )
 
-from AMOR.training.metrics3d import (
-    benchmark_inference,
-    eval_split,
-    mean_epoch_time,
-    model_memory_mb,
-)
+from AMOR.training.metrics3d import eval_split, model_memory_mb
+from AMOR.training.protocol_timing import time_inference, timing_record
 from AMOR.training.torch_utils import (
     clone_state_dict,
     get_model_state_dict,
     relative_field_errors,
-    unwrap_compiled,
 )
 from AMOR.training.loop3d import (
     atomic_torch_save,
     filter_checkpoint_state,
-    l1_loss,
     log_event,
-    relative_l1_loss,
-    set_seed,
     train_model,
 )
 from AMOR.data.flowbench3d import (
     DEFAULT_DATA_DIR,
     DEFAULT_RESULTS_DIR,
+    DEFAULT_SPLIT_SEED,
     compute_norm_stats,
+    default_cache_dir,
     geometry_ids,
     geometry_split,
     make_dataloaders,
@@ -114,7 +109,7 @@ def build_model(model_name: str, x_mmap, rb: PCAReducerVolume | None, hyperparam
     c_out = 4
 
     if model_name == "FNO":
-        from AMOR.models.FNO3d_neuralop import FNO3d  # noqa: WPS433 — optional dep (neuralop)
+        from AMOR.models.FNO_neuralop import FNO3d  # noqa: WPS433 — optional dep (neuralop)
 
         return FNO3d(
             in_channels=c_in,
@@ -183,6 +178,8 @@ def parse_args():
     p = argparse.ArgumentParser(description="Train FNO or AMOR on FlowBench 3D LDC")
     p.add_argument("--model", required=True, choices=["FNO", "AMOR"])
     p.add_argument("--data-dir", default=DATA_DIR)
+    p.add_argument("--cache-dir", default=None,
+                   help="directory of the extracted .npy arrays (default: <data-dir>_npy)")
     p.add_argument("--results-dir", default=RESULTS_DIR)
     p.add_argument("--dry-run", action="store_true", help="Print config + one forward pass, no training")
     p.add_argument("--epochs", type=int, default=None)
@@ -196,12 +193,12 @@ def parse_args():
     p.add_argument("--k-in", type=int, default=360, help="Fixed AMOR input modes")
     p.add_argument("--k-out", type=int, default=100, help="Fixed AMOR output modes")
     p.add_argument("--run-tag", default=None, help="Suffix for result/log filenames (e.g. k150_k20)")
-    p.add_argument("--seed", type=int, default=None, help="Run seed for initialization and batch order.")
+    p.add_argument("--seed", type=int, default=None, help="Run seed for the weight initialization.")
     p.add_argument(
         "--split-seed",
         type=int,
-        default=42,
-        help="Seed for the geometry split and basis RNG (default: 42).",
+        default=DEFAULT_SPLIT_SEED,
+        help="Seed of the geometry permutation and the basis RNG (default: 42).",
     )
     p.add_argument(
         "--resume-from",
@@ -239,9 +236,9 @@ def parse_args():
         help="Training autocast. bf16 does not use a GradScaler. Eval stays fp32.",
     )
     p.add_argument(
-        "--no-block-checkpoint",
+        "--block-checkpoint",
         action="store_true",
-        help="Keep block activations (faster). Default recomputes them to save GPU memory.",
+        help="AMOR: recompute block activations in the backward pass (sets AMOR_BLOCK_CHECKPOINT=1).",
     )
     p.add_argument(
         "--probe-batches",
@@ -269,11 +266,6 @@ def print_training_summary(args, split, x_mmap, y_mmap, hyperparams):
 
 
 def main():
-    import os as _os
-    _env_bin = _os.path.join(sys.prefix, "bin")
-    if _env_bin not in _os.environ.get("PATH", ""):
-        _os.environ["PATH"] = _env_bin + ":" + _os.environ.get("PATH", "")
-
     args = parse_args()
     hyperparams = dict(HYPERPARAMETERS)
     if args.epochs is not None:
@@ -284,9 +276,7 @@ def main():
         hyperparams["batch_size"] = args.batch_size
     if args.seed is not None:
         hyperparams["seed"] = int(args.seed)
-    hyperparams["split_seed"] = int(
-        args.split_seed if args.split_seed is not None else hyperparams["seed"]
-    )
+    hyperparams["split_seed"] = int(args.split_seed)
     if args.k_in is not None:
         hyperparams["k_in"] = args.k_in
     if args.k_out is not None:
@@ -303,8 +293,7 @@ def main():
     hyperparams["laplacian_periodic"] = bool(args.laplacian_periodic)
     if args.amp is not None:
         hyperparams["amp"] = args.amp
-    if args.no_block_checkpoint:
-        os.environ["AMOR_BLOCK_CHECKPOINT"] = "0"
+    os.environ["AMOR_BLOCK_CHECKPOINT"] = "1" if args.block_checkpoint else "0"
     if args.probe_batches:
         hyperparams["probe_batches"] = int(args.probe_batches)
         hyperparams["epochs"] = 1
@@ -321,11 +310,14 @@ def main():
         hyperparams["share_bases"] = True
 
     run_tag = args.run_tag
-    if run_tag is None and args.k_in is not None and args.k_out is not None:
+    if run_tag is None and args.model == "AMOR" and args.k_in is not None and args.k_out is not None:
         run_tag = f"k{args.k_in}_k{args.k_out}"
         if args.basis_type != "pca":
             run_tag = f"{run_tag}_{args.basis_type}"
-    file_stem = f"ldc3d_{args.model}" + (f"_{run_tag}" if run_tag else "")
+    file_stem = (
+        f"ldc3d_{args.model}" + (f"_{run_tag}" if run_tag else "") + f"_s{hyperparams['seed']}"
+    )
+    basis_stem = f"ldc3d_AMOR_split{hyperparams['split_seed']}"
 
     os.makedirs(args.results_dir, exist_ok=True)
     result_path = os.path.join(args.results_dir, f"{file_stem}_results.json")
@@ -340,11 +332,12 @@ def main():
     run_log_path = os.path.join(args.results_dir, f"{file_stem}_run_log.jsonl")
     log_event(run_log_path, "job_start", model=args.model, device=str(device))
 
-    print("Opening mmap arrays (may take ~1-2 min)...")
+    print("Opening memory-mapped arrays (extracts the .npz archives on first use)...")
     t_mmap = time.time()
-    x_mmap, y_mmap = open_flowbench_mmap(args.data_dir)
+    cache_dir = args.cache_dir or str(default_cache_dir(args.data_dir))
+    x_mmap, y_mmap = open_flowbench_mmap(args.data_dir, cache_dir)
     log_event(run_log_path, "mmap_open", seconds=round(time.time() - t_mmap, 1))
-    geom = geometry_ids(x_mmap)
+    geom = geometry_ids(x_mmap, cache_dir)
     split = geometry_split(
         geom,
         train_frac=hyperparams["train_frac"],
@@ -358,7 +351,7 @@ def main():
     norm = compute_norm_stats(x_mmap, y_mmap, split.train_idx)
     log_event(run_log_path, "norm_stats", seconds=round(time.time() - t_norm, 1))
     save_split_artifact(
-        os.path.join(args.results_dir, "ldc3d_split.json"),
+        os.path.join(args.results_dir, f"ldc3d_split{hyperparams['split_seed']}.json"),
         split,
         norm,
         hyperparams,
@@ -366,11 +359,12 @@ def main():
 
     loaders = make_dataloaders(
         x_mmap, y_mmap, split, norm, hyperparams["batch_size"], hyperparams["num_workers"],
-        generator=shuffle_generator(int(hyperparams["seed"])),
+        generator=shuffle_generator(),
     )
 
     rb = None
     k_in = k_out = None
+    basis_file = None
     if args.model == "AMOR":
         n_train = len(split.train_idx)
         k_in_fixed = hyperparams.get("k_in")
@@ -388,7 +382,7 @@ def main():
             lap_tag = f"{pca_tag}_laplacian"
             if hyperparams["laplacian_periodic"]:
                 lap_tag += "_periodic"
-            basis_path = os.path.join(args.results_dir, f"ldc3d_AMOR_{lap_tag}_basis.npz")
+            basis_path = os.path.join(args.results_dir, f"{basis_stem}_{lap_tag}_basis.npz")
             if os.path.exists(basis_path):
                 print(f"Loading cached Laplacian basis: {basis_path}")
                 rb = PCAReducerVolume.load(basis_path)
@@ -407,6 +401,7 @@ def main():
                     int(k_out_fixed),
                     laplacian_periodic=hyperparams["laplacian_periodic"],
                     random_state=int(hyperparams["split_seed"]),
+                    norm=norm,
                 )
                 rb.save(basis_path)
                 log_event(
@@ -420,8 +415,9 @@ def main():
                 )
             # Already sized to k_in/k_out; still truncate defensively.
             rb.truncate(int(k_in_fixed), int(k_out_fixed))
+            basis_file = basis_path
         else:
-            pca_path = os.path.join(args.results_dir, f"ldc3d_AMOR_{pca_tag}_pca.npz")
+            pca_path = os.path.join(args.results_dir, f"{basis_stem}_{pca_tag}_pca.npz")
             if os.path.exists(pca_path):
                 print(f"Loading cached PCA: {pca_path}")
                 rb = PCAReducerVolume.load(pca_path)
@@ -441,6 +437,7 @@ def main():
                     min_components_in=k_in_fixed,
                     min_components_out=min_pca_out,
                     mmap_dir=mmap_dir,
+                    norm=norm,
                 )
                 pca_k_in, pca_k_out = rb.k_from_cutoff(
                     j_in=hyperparams["pca_j_in"],
@@ -464,6 +461,7 @@ def main():
                 )
             rb.truncate(keep_k_in, keep_k_out)
             rb.save(pca_path)
+            basis_file = pca_path
             log_event(
                 run_log_path,
                 "pca_saved",
@@ -501,8 +499,7 @@ def main():
             {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"flowbench_{args.model}"),
              "dataset": "flowbench", "model": args.model, "params": n_params,
              "precision": "fp32",
-             "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1"),
-             "note": "fp32, no bf16; block checkpoint follows AMOR_BLOCK_CHECKPOINT"},
+             "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
         )
         return
 
@@ -544,15 +541,6 @@ def main():
     if args.dry_run:
         print("Dry-run complete. Review config above before submitting Slurm jobs.")
         return
-
-    if args.model == "FNO":
-        try:
-            model = torch.compile(model)
-            print("torch.compile enabled")
-        except Exception as exc:
-            print(f"torch.compile skipped: {exc}")
-    else:
-        print("torch.compile skipped for AMOR (GPU memory)")
 
     t0 = time.time()
     epoch_log_path = os.path.join(args.results_dir, f"{file_stem}_epoch_log.jsonl")
@@ -612,11 +600,12 @@ def main():
     train_phys_l1, train_phys_l2 = eval_split(
         model, loaders["train"], device, y_mean_t, y_std_t, relative_field_errors
     )
-    infer = benchmark_inference(model, loaders["test"], device)
-    epoch_mean_s = mean_epoch_time(history)
+    epoch_times = [float(h["train_pass_s"]) for h in history if "train_pass_s" in h]
+    timing = timing_record(epoch_times, time_inference(model, loaders["test"], device))
     print(
         f"test: rel L1={test_phys_l1:.4f} rel L2={test_phys_l2:.4f} | "
-        f"inference={infer['mean_s']:.4f}s/sample | mean epoch={epoch_mean_s:.1f}s"
+        f"inference={timing['inference_ms_per_sample']:.2f} ms/sample | "
+        f"train={timing['train_sec_per_epoch']:.1f} s/epoch"
     )
 
     metrics_report = {
@@ -624,8 +613,7 @@ def main():
         "train_rel_l2": train_phys_l2,
         "test_rel_l1": test_phys_l1,
         "test_rel_l2": test_phys_l2,
-        "mean_epoch_time_s": epoch_mean_s,
-        "inference_per_sample_s": infer,
+        **timing,
     }
     metrics_path = os.path.join(args.results_dir, f"{file_stem}_metrics.json")
     with open(metrics_path, "w") as f:
@@ -633,6 +621,8 @@ def main():
             {
                 "model": args.model,
                 "run_tag": run_tag,
+                "seed": int(hyperparams["seed"]),
+                "split_seed": int(hyperparams["split_seed"]),
                 "checkpoint": ckpt_path,
                 "k_in": int(k_in) if k_in is not None else None,
                 "k_out": int(k_out) if k_out is not None else None,
@@ -662,6 +652,8 @@ def main():
         **metrics_report,
         "metrics_json": metrics_path,
         "checkpoint": ckpt_path,
+        "basis_file": basis_file,
+        "file_stem": file_stem,
     }
     if k_in is not None:
         result["k_in"] = int(k_in)

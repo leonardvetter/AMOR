@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""AMOR basis ablation on nonlinear diffusion (f,m)->u, frozen best config."""
+"""AMOR basis ablation on nonlinear diffusion (f,m)->u, frozen best config.
+
+Training uses ``AMOR.training.loop2d``; split and seeding follow
+``AMOR.data.splits.SPLIT_RULE`` (learned bases draw their random
+initialization from the run seed); timings follow
+``AMOR.training.protocol_timing``.
+"""
 
 from __future__ import annotations
 
 import argparse
-import copy
-import importlib.util
 import json
 import os
 import sys
-import time
-from pathlib import Path as _PathForAmor
 
 import numpy as np
 from pathlib import Path
@@ -18,7 +20,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
-from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader, TensorDataset
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +35,8 @@ from AMOR.models.PCAReducer import (  # noqa: E402
     fit_random_init_basis,
 )
 from AMOR.models.prior_cov import LowRankPriorCov  # noqa: E402
+from AMOR.training.loop2d import train_model  # noqa: E402
+from AMOR.training.protocol_timing import time_inference, timing_record  # noqa: E402
 
 LEARNED = ("learned_qr", "learned_cayley")
 FIXED = ("pca", "chebyshev", "legendre", "jacobi", "laplacian")
@@ -155,67 +158,6 @@ def eval_phys(model, loader, dev, ym, ys):
     return torch.cat(l1s).mean().item() * 100, torch.cat(l2s).mean().item() * 100
 
 
-@torch.no_grad()
-def infer_ms(model, loader, dev):
-    model.eval()
-    xb = next(iter(loader))[0].to(dev)
-    bs = xb.size(0)
-    for _ in range(2):
-        model(xb)
-    if dev.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.time()
-    for _ in range(5):
-        model(xb)
-    if dev.type == "cuda":
-        torch.cuda.synchronize()
-    return (time.time() - t0) / (5 * bs) * 1000
-
-
-def train(model, tr, va, dev, args):
-    opt = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
-        betas=(0.9, 0.999), eps=1e-8,
-    )
-    sch = CosineAnnealingLR(opt, T_max=args.epochs, eta_min=0.0)
-    def l1(p, t):
-        batch = p.shape[0]
-        p = p.reshape(batch, -1)
-        t = t.reshape(batch, -1)
-        return ((p - t).abs().sum(1) / t.abs().sum(1).clamp_min(1e-8)).mean()
-    best, be, best_st, pat, ep_ran, t0 = float("inf"), 0, copy.deepcopy(model.state_dict()), 0, 0, time.time()
-    for ep in range(args.epochs):
-        ep_ran = ep + 1
-        model.train()
-        for xb, yb in tr:
-            xb, yb = xb.to(dev), yb.to(dev)
-            opt.zero_grad()
-            loss = l1(model(xb), yb)
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite train loss at epoch {ep + 1}")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
-            opt.step()
-        sch.step()
-        model.eval()
-        vl = 0.0
-        with torch.no_grad():
-            for xb, yb in va:
-                xb, yb = xb.to(dev), yb.to(dev)
-                vl += l1(model(xb), yb).item() * xb.size(0)
-        vl /= max(1, len(va.dataset))
-        if vl < best:
-            best, be, best_st, pat = vl, ep, copy.deepcopy(model.state_dict()), 0
-        else:
-            pat += 1
-        if ep == 0 or (ep + 1) % 10 == 0:
-            print(f"  epoch {ep + 1} val_l1={vl:.6f} best={best:.6f}@{be + 1}", flush=True)
-        if pat >= args.early_stopping_patience:
-            break
-    model.load_state_dict(best_st)
-    return best, be + 1, ep_ran, time.time() - t0
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data_path", default=expand("${AMOR_SCRATCH_DATA}/nonlinear_fvar_5_flen_0.2_mvar_1_mlen_0.3_big.npz"))  # rename path on a different cluster
@@ -254,7 +196,7 @@ def main():
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     tag_early = args.tag or args.basis_type
-    mp_early = os.path.join(args.checkpoint_dir, f"amor_nonlinear_{tag_early}_metrics.json")
+    mp_early = os.path.join(args.checkpoint_dir, f"amor_nonlinear_{tag_early}_s{args.seed}_metrics.json")
     if args.skip_if_exists and os.path.isfile(mp_early):
         print(f"Skip {mp_early}")
         return
@@ -264,8 +206,8 @@ def main():
     X, Y, grid_n = load_data(args.data_path, args.num_samples)
     print(f"Loaded nonlinear diffusion: samples={len(X)} grid={grid_n}  map (f,m)->u", flush=True)
     n = len(X)
-    from AMOR.data.splits import seeded_split
-    tr, va, te = seeded_split(n, args.seed)
+    from AMOR.data.splits import DATA_SEED, SPLIT_RULE, sequential_split
+    tr, va, te = sequential_split(n)
     Xtr, Xva, Xte = X[tr], X[va], X[te]
     Ytr, Yva, Yte = Y[tr], Y[va], Y[te]
     Xm = Xtr.mean((0, 2, 3), keepdims=True)
@@ -283,13 +225,13 @@ def main():
     mk = lambda Xa, Ya, sh: DataLoader(
         TensorDataset(torch.from_numpy(Xa), torch.from_numpy(Ya)),
         batch_size=BATCH, shuffle=sh,
-        generator=shuffle_generator(args.seed) if sh else None,
+        generator=shuffle_generator() if sh else None,
     )
     tr, va, te = mk(Xtr, Ytr, True), mk(Xva, Yva, False), mk(Xte, Yte, False)
 
     dis_path = args.dis_rows_path or os.path.join(args.checkpoint_dir, "dis_rows.npz")
     learned = args.basis_type in LEARNED
-    basis_seed = args.seed
+    basis_seed = args.seed if learned else DATA_SEED
     rb = fit_basis(args.basis_type, Xtr, Ytr, args.k_in, args.k_out, basis_seed, False, 1.0, 1.0, dis_path)
     kin, kout = min(args.k_in, rb.pca_in.n_components_), min(args.k_out, rb.pca_out.n_components_)
     if hasattr(rb, "truncate"):
@@ -317,7 +259,7 @@ def main():
         {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"nl_AMOR_{tag}"),
          "dataset": tag, "model": "AMOR", "basis": args.basis_type,
          "params": n_params, "precision": "fp32",
-         "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1")},
+         "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
     ):
         return
     n_blocks = model.n_nonlocal_blocks()
@@ -326,22 +268,28 @@ def main():
         f"blocks={n_blocks} factorized={fact} params={n_params:,}",
         flush=True,
     )
-    _, be, ep_ran, ttrain = train(model, tr, va, dev, args)
+    hp = {
+        "lr": args.lr, "weight_decay": args.weight_decay, "epochs": args.epochs,
+        "max_grad_norm": args.max_grad_norm, "early_stopping_patience": args.early_stopping_patience,
+        "early_stopping_min_delta": 0.0,
+    }
+    best_val, be, epoch_times = train_model(model, tr, va, dev, hp)
+    be += 1
+    ep_ran = len(epoch_times)
     tl1, tl2 = eval_phys(model, te, dev, Ym, Ys)
-    infer = infer_ms(model, te, dev)
+    timing = timing_record(epoch_times, time_inference(model, te, dev))
     summary = dict(dataset="nonlinear_diffusion", basis_type=args.basis_type, k_in=kin, k_out=kout,
                    width=args.width, layers=args.layers, n_blocks=n_blocks,
                    use_factorized_weights=str(fact),
                    num_params=n_params, batch_size=BATCH, epochs_ran=ep_ran, best_epoch=be,
-                   test_rel_l1=tl1, test_rel_l2=tl2,
-                   train_sec_per_epoch=ttrain / max(1, ep_ran), inference_ms_per_sample=infer,
-                   training_time_sec=ttrain, dis_rows_path=dis_path if args.basis_type == "dis" else None,
-                   tag=tag)
-    mp = os.path.join(args.checkpoint_dir, f"amor_nonlinear_{tag}_metrics.json")
+                   best_val_loss=float(best_val), test_rel_l1=tl1, test_rel_l2=tl2,
+                   dis_rows_path=dis_path if args.basis_type == "dis" else None,
+                   tag=tag, seed=args.seed, split_rule=SPLIT_RULE, **timing)
+    mp = os.path.join(args.checkpoint_dir, f"amor_nonlinear_{tag}_s{args.seed}_metrics.json")
     with open(mp, "w") as f:
         json.dump(summary, f, indent=2)
     torch.save({"model_state_dict": model.state_dict(), **summary},
-               os.path.join(args.checkpoint_dir, f"amor_nonlinear_{tag}_best.pt"))
+               os.path.join(args.checkpoint_dir, f"amor_nonlinear_{tag}_s{args.seed}_best.pt"))
     print(summary)
 
 

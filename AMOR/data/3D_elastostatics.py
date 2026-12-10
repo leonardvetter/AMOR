@@ -21,6 +21,9 @@ E(x) drawn from a low-dimensional truncated KL / spectral GRF on log-E:
 
 Discretization: trilinear hex FEM on an N^3 nodal grid (N-1)^3 cells.
 With fixed nu, element stiffness Ke = E_elem * Ke0(nu); Ke0 precomputed once.
+X[s, i, j, k] and Y[s, :, i, j, k] refer to the node (x_i, y_j, z_k).
+Datasets that store X transposed relative to the FEM solve (including the
+Zenodo arrays) pair Y[s] with the modulus X[s].transpose(2, 1, 0); see ``AMOR.data.elastostatics3d``.
 
 Solver:
     N small  -> scipy sparse direct (UMFPACK/SuperLU)
@@ -263,7 +266,9 @@ def _top_traction_force(N: int, h: float, t0: float) -> np.ndarray:
 def assemble_K(E_nodes: np.ndarray, Ke0: np.ndarray, conn: np.ndarray) -> sp.csr_matrix:
     """Assemble global stiffness; E_elem = mean of 8 corner nodal E."""
     n_elem = conn.shape[0]
-    E_elem = E_nodes.ravel()[conn].mean(axis=1)  # (n_elem,)
+    # Node index n = i + N*j + N*N*k (``_node_index``) equals the Fortran-order
+    # flat index of E_nodes[i, j, k].
+    E_elem = E_nodes.ravel(order="F")[conn].mean(axis=1)  # (n_elem,)
     ii_local, jj_local = np.meshgrid(np.arange(24), np.arange(24), indexing="ij")
     ii_local = ii_local.ravel()
     jj_local = jj_local.ravel()
@@ -346,7 +351,7 @@ def make_matrix_free_operator(
     dirichlet_dofs: np.ndarray,
 ) -> Tuple[spla.LinearOperator, np.ndarray]:
     """LinearOperator for Dirichlet-reduced system + Jacobi diagonal estimate."""
-    E_elem = E_nodes.ravel()[conn].mean(axis=1)
+    E_elem = E_nodes.ravel(order="F")[conn].mean(axis=1)  # see assemble_K
     ndof = 3 * int(E_nodes.size)
     dmask = np.zeros(ndof, dtype=bool)
     dmask[dirichlet_dofs] = True

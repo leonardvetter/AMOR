@@ -5,6 +5,7 @@ Complements matched sweeps in timing_scaling.json:
   - modes: fixed width=24, k_in = k_out = k for k in grid
   - width: fixed k_in = k_out = 16, vary width
 
+Timing definitions as in bench_elastostatics_timing_scaling.measure.
 Writes timing_independent.json.
 """
 
@@ -35,7 +36,7 @@ from bench_elastostatics_timing_scaling import (  # noqa: E402
     make_synthetic_rb,
     measure,
 )
-from AMOR.data.elastostatics3d import open_elastostatics_mmap, random_split  # noqa: E402
+from AMOR.data.elastostatics3d import open_elastostatics_mmap, sequential_split_3d  # noqa: E402
 
 # Dense equal-rank grid: k_in = k_out = k
 AMOR_KS = [1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64]
@@ -58,7 +59,7 @@ def main():
     np.random.seed(SEED)
 
     x_mmap, y_mmap, _ = open_elastostatics_mmap(args.data_path)
-    split = random_split(x_mmap.shape[0], seed=SEED)
+    split = sequential_split_3d(x_mmap.shape[0])
     train_idx = np.asarray(split.train_idx, dtype=np.int64)
     N = int(x_mmap.shape[-1])
     c_in, c_out = int(x_mmap.shape[1]), int(y_mmap.shape[1])

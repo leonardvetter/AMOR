@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Train FNO or AMOR on 3D elastostatics: E(x) -> (ux,uy,uz).
 
-Recommended fair compare (from timing probe):
-  N=64, layers=4, FNO modes=12^3, AMOR pca_j=0.999, width 24.
-
-Optimizer/schedule: AdamW 2e-3, wd 1e-4, L1, cosine annealing (see train_3d_common).
+Defaults: N=64, 4 blocks/layers, width 24, FNO (neuraloperator) modes 12^3,
+AMOR PCA at 99.9% variance with dense coefficient tensors.
+Optimizer/schedule: AdamW 2e-3, wd 1e-4, relative L1, cosine annealing
+(``AMOR.training.loop3d``). Split and seeding follow
+``AMOR.data.splits.SPLIT_RULE``; per-channel z-score normalization from the
+train split; the PCA basis is fit on the normalized fields. Timings follow
+``AMOR.training.protocol_timing``; both models run in eager mode.
 """
 
 from __future__ import annotations
@@ -35,18 +38,13 @@ from AMOR.data.elastostatics3d import (  # noqa: E402
     compute_norm_stats,
     make_dataloaders,
     open_elastostatics_mmap,
-    random_split,
     save_split_artifact,
+    sequential_split_3d,
 )
-from AMOR.training.loop3d import log_event, set_seed, train_model  # noqa: E402
-from AMOR.training.torch_utils import (  # noqa: E402
-    clone_state_dict,
-    get_model_state_dict,
-    unwrap_compiled,
-)
+from AMOR.training.loop3d import log_event, train_model  # noqa: E402
+from AMOR.training.protocol_timing import time_inference, timing_record  # noqa: E402
 from AMOR.training.trainer3d import (  # noqa: E402
     HYPERPARAMETERS,
-    benchmark_inference,
     build_model,
     j_variance_tag,
     load_epoch_log,
@@ -54,7 +52,6 @@ from AMOR.training.trainer3d import (  # noqa: E402
     pca_variance_targets,
     relative_field_errors,
     save_state_dict_compat,
-    strip_compile_prefix,
     summarize_epoch_times,
 )
 
@@ -67,6 +64,10 @@ def data_path_for_N(N: int) -> str:
 
 
 def run_prefix(N: int, model: str, hyperparams: dict) -> str:
+    return _run_prefix_body(N, model, hyperparams) + f"_s{int(hyperparams['seed'])}"
+
+
+def _run_prefix_body(N: int, model: str, hyperparams: dict) -> str:
     base = f"elast_N{N}_{model}"
     if model == "FNO":
         modes = hyperparams.get("fno_modes", (12, 12, 12))
@@ -105,13 +106,7 @@ def parse_args():
     p.add_argument("--layers", type=int, default=None)
     p.add_argument("--weight-decay", type=float, default=None)
     p.add_argument("--patience", type=int, default=None)
-    p.add_argument("--seed", type=int, default=None)
-    p.add_argument(
-        "--split-seed",
-        type=int,
-        default=42,
-        help="Seed for the sample split, normalization set, and PCA RNG (default: 42).",
-    )
+    p.add_argument("--seed", type=int, default=None, help="weight initialization seed")
     p.add_argument(
         "--factorized-weights",
         choices=("true", "false"),
@@ -129,15 +124,10 @@ def parse_args():
     p.add_argument("--eval-only", action="store_true")
     p.add_argument("--limit-train", type=int, default=None)
     p.add_argument("--limit-eval", type=int, default=None)
-    p.add_argument("--no-compile", action="store_true")
     return p.parse_args()
 
 
 def main():
-    env_bin = os.path.join(sys.prefix, "bin")
-    if env_bin not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = env_bin + ":" + os.environ.get("PATH", "")
-
     args = parse_args()
     N = int(args.N)
     args.data_path = args.data_path or data_path_for_N(N)
@@ -168,9 +158,6 @@ def main():
         hyperparams["fno_modes"] = (m, m, m)
     if args.seed is not None:
         hyperparams["seed"] = int(args.seed)
-    hyperparams["split_seed"] = int(
-        args.split_seed if args.split_seed is not None else hyperparams["seed"]
-    )
     hyperparams["use_factorized_weights"] = args.factorized_weights == "true"
     if args.train_frac is not None:
         hyperparams["train_frac"] = float(args.train_frac)
@@ -190,7 +177,8 @@ def main():
         print(f"Result exists: {result_path}\nDelete to re-run.")
         sys.exit(0)
 
-    from AMOR.data.splits import apply_weight_seed, shuffle_generator
+    from AMOR.data.splits import DATA_SEED, SPLIT_RULE, apply_weight_seed, shuffle_generator
+    hyperparams["split_rule"] = SPLIT_RULE
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
     wall_start = time.time()
@@ -199,11 +187,10 @@ def main():
 
     print("Opening mmap arrays...")
     x_mmap, y_mmap, ds_meta = open_elastostatics_mmap(args.data_path)
-    split = random_split(
+    split = sequential_split_3d(
         x_mmap.shape[0],
         train_frac=hyperparams["train_frac"],
         val_frac=hyperparams["val_frac"],
-        seed=int(hyperparams["split_seed"]),
     )
     if args.limit_train is not None or args.limit_eval is not None:
         lt = args.limit_train if args.limit_train is not None else len(split.train_idx)
@@ -229,7 +216,7 @@ def main():
     )
     loaders = make_dataloaders(
         x_mmap, y_mmap, split, norm, hyperparams["batch_size"], hyperparams["num_workers"],
-        generator=shuffle_generator(int(hyperparams["seed"])),
+        generator=shuffle_generator(),
     )
 
     rb = None
@@ -242,9 +229,10 @@ def main():
         if hyperparams.get("k_in") is not None:
             fit_kw["n_components_in"] = int(hyperparams["k_in"])
             fit_kw["n_components_out"] = int(hyperparams["k_out"])
-        rb = PCAReducerVolume(random_state=int(hyperparams["split_seed"])).fit_from_mmap(
+        rb = PCAReducerVolume(random_state=DATA_SEED).fit_from_mmap(
             x_mmap, y_mmap, split.train_idx, **fit_kw,
             mmap_dir=os.environ.get("TMPDIR", "/tmp"),
+            norm=norm,
         )
         if hyperparams.get("k_in") is not None:
             k_in = min(int(hyperparams["k_in"]), rb.pca_in.n_components_)
@@ -274,7 +262,7 @@ def main():
             {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"elastostatics_{args.model}"),
              "dataset": "elastostatics", "model": args.model, "params": n_params,
              "precision": "fp32",
-             "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1")},
+             "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
         )
         return
 
@@ -301,12 +289,6 @@ def main():
             train_loop_s = float(training_end.get("total_train_s", 0.0))
             elapsed = train_loop_s
     else:
-        if not args.no_compile:
-            try:
-                model = torch.compile(model)
-                print("torch.compile enabled")
-            except Exception as exc:
-                print(f"torch.compile skipped: {exc}")
         t0 = time.time()
         log_event(run_log_path, "training_start", epoch_log=epoch_log_path)
         best_val, best_epoch, history, train_loop_s = train_model(
@@ -353,9 +335,11 @@ def main():
     print(f"test: rel L1={metrics['test_rel_l1']:.4f}  "
           f"rel L2={metrics['test_rel_l2']:.4f}")
 
-    infer_stats = benchmark_inference(model, loaders["test"], device, y_mean, y_std)
-    metrics.update(infer_stats)
-    print(f"inference: {infer_stats['inference_ms_per_sample']:.2f} ms/sample")
+    epoch_times = [float(h["train_pass_s"]) for h in history if "train_pass_s" in h]
+    timing = timing_record(epoch_times, time_inference(model, loaders["test"], device))
+    metrics.update(timing)
+    print(f"train {timing['train_sec_per_epoch']:.2f} s/epoch | "
+          f"inference: {timing['inference_ms_per_sample']:.2f} ms/sample")
 
     epoch_stats = summarize_epoch_times(epoch_log_path)
     if epoch_stats:

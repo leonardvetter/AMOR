@@ -15,12 +15,18 @@ import torch
 import torch.nn as nn
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+from AMOR.training.protocol_timing import EpochClock
+
 
 def train_model(model, train_loader, val_loader, epochs=300, lr=2e-3, weight_decay=1e-4,
                 max_grad_norm=3.0, device='cuda', early_stopping_patience=50, dt=1.0,
                 initial_state_dict=None, resume_best_val_rel_l1=None, resume_best_epoch=0,
                 epoch_offset=0, max_epochs_display=None):
-    """Train with L1; select best checkpoint by validation relative L1."""
+    """Train with L1; select best checkpoint by validation relative L1.
+
+    Returns ``(train_losses, val_losses, best_val_rel_l1, training_time, best_epoch,
+    epochs_ran, epoch_times)``; ``epoch_times`` are training-pass times per epoch.
+    """
     start_time = time.time()
 
     model.to(device)
@@ -48,11 +54,13 @@ def train_model(model, train_loader, val_loader, epochs=300, lr=2e-3, weight_dec
     has_val = len(val_loader.dataset) > 0
     best_model_state = copy.deepcopy(model.state_dict())
     display_max = max_epochs_display if max_epochs_display is not None else epoch_offset + epochs
+    clock = EpochClock(device)
 
     for epoch in range(epochs):
         # Training phase
         model.train()
         train_loss = 0.0
+        clock.start()
         for xb, yb in train_loader:
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
@@ -62,6 +70,7 @@ def train_model(model, train_loader, val_loader, epochs=300, lr=2e-3, weight_dec
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
             optimizer.step()
             train_loss += loss.item() * xb.size(0)
+        clock.stop()
         train_loss /= len(train_loader.dataset)
 
         # Validation phase
@@ -138,7 +147,7 @@ def train_model(model, train_loader, val_loader, epochs=300, lr=2e-3, weight_dec
     training_time = time.time() - start_time
     epochs_ran = epoch_offset + epoch + 1
 
-    return train_losses, val_losses, best_val_rel_l1, training_time, best_epoch, epochs_ran
+    return train_losses, val_losses, best_val_rel_l1, training_time, best_epoch, epochs_ran, clock.times
 
 
 def compute_rel_metrics(model, loader, device, xy_mean, xy_std, dt=1.0):

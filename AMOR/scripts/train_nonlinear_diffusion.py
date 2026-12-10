@@ -4,11 +4,12 @@ Train AMOR, FNO, and PCANet on nonlinear diffusion datasets
 (nonlinear_fvar_{fvar}_flen_{flen}_mvar_{mvar}_mlen_{mlen}.npz).
 
 Trains each model on each prior, then cross-eval on all three. Results saved
-incrementally per (dataset, model); interrupt-safe resume.
+incrementally per (dataset, model, seed); interrupt-safe resume.
 
-Hyperparams: AdamW lr=2e-3 wd=1e-4; CosineAnnealingLR T_max=500; L1 train loss;
-AMOR k_in=k_out=144; PCANet hidden=1024 depth=5; FNO modes=(12,12) width=24 layers=4.
-Split: sequential 70%/20%/10% of first num_samples.
+Hyperparams: AdamW lr=2e-3 wd=1e-4; CosineAnnealingLR T_max=epochs (300);
+relative L1 train loss; early stopping patience 50; AMOR k_in=k_out=144;
+PCANet hidden=1024 depth=5; FNO (neuraloperator) n_modes=(12,12) width=24 layers=4.
+Split: ``AMOR.data.splits.SPLIT_RULE`` on the first num_samples.
 """
 
 import sys
@@ -18,28 +19,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from AMOR.paths import expand  # noqa: E402
 
 import argparse
-import copy
 import gc
 import json
 import os
-import sys
 import time
 
 import numpy as np
 import pandas as pd
 import torch
-from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader, TensorDataset
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 repo_root = os.path.dirname(os.path.dirname(script_dir))
 
 from AMOR.models.amor import AMOR
-from AMOR.models.FNO_model import FNO2d
+from AMOR.models.FNO_neuralop import FNO2d
 from AMOR.models.PCANet import PCANet
 from AMOR.models.PCAReducer import PCAReducerMultiChannel
-from AMOR.data.splits import SPLIT_RULE, apply_weight_seed, seeded_split, shuffle_generator
+from AMOR.data.splits import (
+    DATA_SEED,
+    SPLIT_RULE,
+    apply_weight_seed,
+    sequential_split,
+    shuffle_generator,
+)
 from AMOR.training.loop2d import l1_loss, train_model
+from AMOR.training.protocol_timing import time_inference, timing_record
 
 HYPERPARAMETERS = {
     'layers': 4,
@@ -65,16 +70,6 @@ DATASETS = {
     'nonlinear_fvar_2_flen_0.4_mvar_0.5_mlen_0.5.npz': 'fvar_2_flen_0.4_mvar_0.5_mlen_0.5',
     'nonlinear_fvar_10_flen_0.1_mvar_2_mlen_0.15.npz': 'fvar_10_flen_0.1_mvar_2_mlen_0.15',
 }
-
-
-
-
-def l1_loss(pred, target):
-    """Mean per-sample relative L1."""
-    batch = pred.shape[0]
-    pred = pred.reshape(batch, -1)
-    target = target.reshape(batch, -1)
-    return ((pred - target).abs().sum(1) / target.abs().sum(1).clamp_min(1e-8)).mean()
 
 
 def load_nonlinear_dataset(dataset_path, num_samples=10000):
@@ -169,12 +164,6 @@ def parse_args():
 def main():
     args = parse_args()
 
-    # Ensure conda env bin is in PATH so torch.compile can find g++ for C++ codegen
-    import os as _os
-    _env_bin = _os.path.join(sys.prefix, 'bin')
-    if _env_bin not in _os.environ.get('PATH', ''):
-        _os.environ['PATH'] = _env_bin + ':' + _os.environ.get('PATH', '')
-
     if args.seed is not None:
         HYPERPARAMETERS['seed'] = int(args.seed)
     data_dir = expand('${AMOR_SCRATCH_DATA}')  # rename path on a different cluster
@@ -207,8 +196,8 @@ def main():
             train_dataset_path, HYPERPARAMETERS['num_samples']
         )
         n = len(X_full)
-        train_idx, val_idx, test_idx = seeded_split(
-            n, HYPERPARAMETERS['seed'], HYPERPARAMETERS['train_frac'], HYPERPARAMETERS['val_frac'],
+        train_idx, val_idx, test_idx = sequential_split(
+            n, HYPERPARAMETERS['train_frac'], HYPERPARAMETERS['val_frac'],
         )
         n_train, n_val = len(train_idx), len(val_idx)
         X_train, X_val, X_test = X_full[train_idx], X_full[val_idx], X_full[test_idx]
@@ -236,7 +225,7 @@ def main():
                 torch.from_numpy(Y_train).float(),
             ),
             batch_size=HYPERPARAMETERS['batch_size'], shuffle=True, num_workers=0,
-            generator=shuffle_generator(HYPERPARAMETERS['seed']),
+            generator=shuffle_generator(),
         )
         val_loader = DataLoader(
             TensorDataset(
@@ -257,7 +246,7 @@ def main():
         print("Computing PCA...")
         rb = PCAReducerMultiChannel(
             bc_weight=1.0, boundary_threshold=0.1, use_boundary_weighting=False,
-            random_state=HYPERPARAMETERS['seed'],
+            random_state=DATA_SEED,
         ).fit(X_train, Y_train)
         k = HYPERPARAMETERS['k']
         k_in = min(k, rb.pca_in.n_components_)
@@ -311,7 +300,7 @@ def main():
             model_factories = {args.model: model_factories[args.model]}
 
         for model_name, model_factory in model_factories.items():
-            seed_tag = f"_s{HYPERPARAMETERS['seed']}" if args.results_dir else ""
+            seed_tag = f"_s{HYPERPARAMETERS['seed']}"
             result_path = os.path.join(
                 results_dir, f"{train_dataset_type}_{model_name}{seed_tag}_results.json"
             )
@@ -334,17 +323,12 @@ def main():
                 {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"nl_{train_dataset_type}_{model_name}"),
                  "dataset": train_dataset_type, "model": model_name,
                  "params": n_params, "precision": "fp32",
-                 "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1")},
+                 "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
             ):
                 continue
 
-            try:
-                model = torch.compile(model)
-            except Exception:
-                pass  # fall back to eager mode
-
             t0 = time.time()
-            best_val_loss, best_epoch = train_model(
+            best_val_loss, best_epoch, epoch_times = train_model(
                 model, train_loader, val_loader, device, HYPERPARAMETERS
             )
             elapsed = time.time() - t0
@@ -352,7 +336,7 @@ def main():
 
             # Save model checkpoint (best weights)
             checkpoint_path = os.path.join(
-                results_dir, f"{train_dataset_type}_{model_name}_model.pt"
+                results_dir, f"{train_dataset_type}_{model_name}{seed_tag}_model.pt"
             )
             torch.save(model.state_dict(), checkpoint_path)
 
@@ -369,6 +353,7 @@ def main():
             print(f"  Train: Rel L1={train_l1:.4f}%  Rel L2={train_l2:.4f}%")
             print(f"  Val:   Rel L1={val_l1:.4f}%  Rel L2={val_l2:.4f}%")
             print(f"  Test:  Rel L1={test_l1:.4f}%  Rel L2={test_l2:.4f}%")
+            timing = timing_record(epoch_times, time_inference(model, test_loader, device))
 
             main_result = {
                 'train_dataset': train_dataset_type,
@@ -394,6 +379,7 @@ def main():
                 'n_train': int(n_train),
                 'n_val': int(n_val),
                 'n_test': int(n - n_train - n_val),
+                **timing,
             }
 
             # Cross-dataset evaluation (model already has best weights)

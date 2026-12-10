@@ -1,11 +1,10 @@
 """AMOR inference and one FEM solve per sample, on the same node.
 
-The historical PCA bundle for the distributed-aero checkpoint is not on disk.
-Inference uses the current AMOR graph at that checkpoint's sizes: 72615 nodes,
-4 input and 3 output channels, k 15/2, width 24, 4 nonlocal blocks, dense T,
-FiLM on (nu, load case). Residual blocks in the June checkpoint stored an
-input-side encoder; the current code encodes the output side, so this times
-the current graph, not a bit-identical replay of that file.
+Inference uses the AMOR graph of the distributed-aero model with random
+orthonormal bases of the same sizes: 72615 nodes, 4 input and 3 output
+channels, k 15/2, width 24, 5 nonlocal blocks, dense T, FiLM on (nu, load
+case). Timings follow ``AMOR.training.protocol_timing``; the FEM reference
+is one scipy direct solve per sample on the h15 marked mesh.
 """
 from __future__ import annotations
 
@@ -19,6 +18,7 @@ import numpy as np
 import torch
 
 from AMOR.models.amor import AMOR
+from AMOR.paths import expand
 from AMOR.training.protocol_timing import run_protocol
 
 
@@ -42,7 +42,7 @@ class _RB:
 
 def _time_inference(device, out_dir: Path):
     model = AMOR(
-        width=24, rb=_RB(), k_in=15, k_out=2, layers=4, dropout=0.0, init_scale=0.1,
+        width=24, rb=_RB(), k_in=15, k_out=2, layers=5, dropout=0.0, init_scale=0.7,
         use_skip_connections=True, use_batch_norm=False, use_coordinates=False,
         use_factorized_weights=False, share_bases=False,
         use_film_conditioning=True, film_hidden=64, film_in_dim=2,
@@ -51,13 +51,16 @@ def _time_inference(device, out_dir: Path):
     # which matches a fixed (nu, case) and does not change the matmul sizes.
     zeros = {}
 
-    def loss_fn(m, x, y):
+    def film_for(x):
         b = x.shape[0]
         film = zeros.get(b)
         if film is None or film.device != x.device:
             film = torch.zeros(b, 2, device=x.device)
             zeros[b] = film
-        return torch.nn.functional.mse_loss(m(x, film), y)
+        return film
+
+    def loss_fn(m, x, y):
+        return torch.nn.functional.mse_loss(m(x, film_for(x)), y)
 
     class _Loader:
         def __iter__(self):
@@ -72,14 +75,15 @@ def _time_inference(device, out_dir: Path):
         out_dir / "rib_distributed_aero_AMOR.json",
         {"entry": "rib_distributed_aero_AMOR", "dataset": "rib_distributed_aero",
          "model": "AMOR", "precision": "fp32", "batch_size_requested": 8,
-         "note": "current AMOR graph at the aero checkpoint sizes; FEM timed separately"},
+         "note": "AMOR graph at the aero model sizes with random bases; FEM timed separately"},
+        forward=lambda m, b: m(b[0], film_for(b[0])),
     )
 
 
 def _time_fem(out_dir: Path, n_solves: int = 3):
     from AMOR.data.aircraft_rib.linear_elasticity_mesh_convergence import solve_elasticity
 
-    mesh = np.load("/users/PAS3244/dvoderhol/data/meshes_3d/rib_h15.0_marked.npz")
+    mesh = np.load(expand("${AMOR_DATA_ROOT}/meshes_3d/rib_h15.0_marked.npz"))
     nodes = np.asarray(mesh["nodes"])
     elements = np.asarray(mesh["elements"])
     diri = {frozenset(int(v) for v in tri) for tri in np.asarray(mesh["dirichlet_tris"])}
@@ -116,10 +120,7 @@ def _time_fem(out_dir: Path, n_solves: int = 3):
 
 
 def main():
-    out = Path(os.environ.get(
-        "AMOR_PROTOCOL_OUT",
-        "/users/PAS3244/dvoderhol/data/followup6_20261009/results/timing",
-    ))
+    out = Path(os.environ.get("AMOR_PROTOCOL_OUT", expand("${AMOR_DATA_ROOT}/timing")))
     out.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _time_inference(device, out)

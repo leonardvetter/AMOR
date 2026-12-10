@@ -7,11 +7,12 @@ validation loss. Best weights are kept in memory and restored at the end.
 from __future__ import annotations
 
 import copy
-import time
 
 import numpy as np
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
+
+from AMOR.training.protocol_timing import EpochClock
 
 
 def set_seed(seed):
@@ -36,6 +37,8 @@ def train_model(model, train_loader, val_loader, device, hyperparams, loss_fn=l1
     Saves best model weights during training and restores them at the end.
     ``loss_fn(pred, target)`` defaults to the mean per-sample relative L1. With ``val_loader=None`` there is no
     validation, no early stopping and no restore: the model after the last epoch is kept.
+    Returns ``(best_val_loss, best_epoch, epoch_times)``; ``epoch_times`` are the
+    training-pass wall-clock times per epoch (``protocol_timing.EpochClock``).
     """
     model = model.to(device)
     optimizer = torch.optim.AdamW(
@@ -51,10 +54,12 @@ def train_model(model, train_loader, val_loader, device, hyperparams, loss_fn=l1
     best_epoch = 0
     best_model_state = copy.deepcopy(model.state_dict())
     patience_counter = 0
+    clock = EpochClock(device)
 
     for epoch in range(hyperparams['epochs']):
         model.train()
         train_loss = 0.0
+        clock.start()
         for xb, yb in train_loader:
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
@@ -64,6 +69,7 @@ def train_model(model, train_loader, val_loader, device, hyperparams, loss_fn=l1
             torch.nn.utils.clip_grad_norm_(model.parameters(), hyperparams['max_grad_norm'])
             optimizer.step()
             train_loss += loss.item() * xb.size(0)
+        clock.stop()
 
         scheduler.step()
         train_loss /= len(train_loader.dataset)
@@ -99,8 +105,8 @@ def train_model(model, train_loader, val_loader, device, hyperparams, loss_fn=l1
                   f"train={train_loss:.6f}, val={val_loss:.6f}")
 
     if val_loader is None:
-        return float('nan'), hyperparams['epochs'] - 1
+        return float('nan'), hyperparams['epochs'] - 1, clock.times
 
     # Restore best model weights
     model.load_state_dict(best_model_state)
-    return best_val_loss, best_epoch
+    return best_val_loss, best_epoch, clock.times

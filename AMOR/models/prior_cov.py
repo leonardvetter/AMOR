@@ -41,12 +41,18 @@ class LowRankPriorCov:
         jitter_frac: float = 1e-4,
         random_state: int = 42,
         min_lam_over_jitter: float = 10.0,
+        min_rank: int = 0,
     ) -> "LowRankPriorCov":
         """Fit C ≈ V diag(λ) Vᵀ + εI from samples.
 
-        Truncates SVD modes with λ < min_lam_over_jitter * ε so C^{1/2}
-        whitening is not polluted by noise-floor directions (critical when
-        requested rank ≫ effective prior rank).
+        The randomized SVD computes k = min(max(rank, min_rank), n-1, d) modes
+        (n-1 bounds the rank of the centered sample covariance). Modes with
+        λ < min_lam_over_jitter · ε are dropped so that C^{1/2} whitening is not
+        dominated by noise-floor directions, except that the leading
+        min(min_rank, k) modes are always retained. With ``min_rank`` = k_in
+        (number of DIS input modes), the retained covariance rank is ≥ k_in
+        whenever n-1 ≥ k_in, so no requested input mode lies entirely in the
+        jitter floor εI.
         """
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
@@ -56,9 +62,15 @@ class LowRankPriorCov:
             raise ValueError(f"need >=2 samples for cov, got {n}")
         mean = X.mean(axis=0)
         Xc = X - mean
-        k = int(min(rank, n - 1, d))
+        k = int(min(max(int(rank), int(min_rank)), n - 1, d))
         if k < 1:
             raise ValueError("cov rank < 1")
+        if int(min_rank) > k:
+            print(
+                f"LowRankPriorCov: min_rank={int(min_rank)} exceeds min(n-1, d)={k}; "
+                f"retaining {k} modes",
+                flush=True,
+            )
         # Xc ≈ U S Vt  ⇒ sample cov ≈ Vt.T @ diag(S^2/(n-1)) @ Vt
         _, s, vt = randomized_svd(
             Xc,
@@ -71,18 +83,24 @@ class LowRankPriorCov:
         # ε relative to leading eigenvalue (stable when spectrum decays).
         jitter = float(jitter_frac) * float(max(lam[0], 1e-30))
         keep = lam >= float(min_lam_over_jitter) * jitter
-        if not np.any(keep):
-            keep[0] = True
+        keep[: max(1, min(int(min_rank), k))] = True
         n_drop = int((~keep).sum())
+        n_floor = int(np.sum(lam[keep] < float(min_lam_over_jitter) * jitter))
         if n_drop:
             print(
                 f"LowRankPriorCov: dropping {n_drop}/{k} modes with "
-                f"λ < {min_lam_over_jitter:g}·ε (ε_pre={jitter:.3e})",
+                f"λ < {min_lam_over_jitter:g}·ε (ε={jitter:.3e})",
+                flush=True,
+            )
+        if n_floor:
+            print(
+                f"LowRankPriorCov: {n_floor} retained modes (forced by min_rank={int(min_rank)}) "
+                f"have λ < {min_lam_over_jitter:g}·ε",
                 flush=True,
             )
         V = V[:, keep]
         lam = lam[keep]
-        jitter = float(jitter_frac) * float(max(lam[0], 1e-30))
+        print(f"LowRankPriorCov: retained rank {lam.size} (computed {k}, n={n}, d={d})", flush=True)
         return cls(
             V=V,
             lam=lam,
@@ -124,6 +142,7 @@ class LowRankPriorCov:
             "cov_lam": self.lam.astype(np.float64),
             "cov_jitter": np.float64(self.jitter),
             "cov_mean": self.mean.astype(np.float32),
+            "cov_rank": np.int64(self.rank),
             "ortho_metric": np.asarray("C_inv"),
             "input_metric": np.asarray("prior_cov"),
         }

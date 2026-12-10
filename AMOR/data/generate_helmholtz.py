@@ -117,7 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_samples", type=int, default=10000)
     args = parser.parse_args()
     SIGMA, RHO = PRESETS[args.preset]
-    OUT_NAME = f"helmholtz_sigma_{SIGMA}_rho_{RHO}.npz"
+    OUT_NAME = f"helmholtz_sigma_{SIGMA:g}_rho_{RHO:g}.npz"
 
     output_dir = expand('${AMOR_SCRATCH_DATA}')
     os.makedirs(output_dir, exist_ok=True)

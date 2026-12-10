@@ -43,16 +43,43 @@ def encoder_from_sigma_phi(
     return sp * scale[:, None]
 
 
-def assert_dual(E: np.ndarray, Phi: np.ndarray, *, atol: float = 1e-3, name: str = "E@Phi") -> float:
-    """Return ||E Φᵀ - I||_F (row convention: both (k, D))."""
+DUAL_ATOL = 1e-3
+
+
+def dual_residual_fro(E: np.ndarray, Phi: np.ndarray) -> float:
+    """||E Φᵀ - I||_F (row convention: both (k, D))."""
+    g = np.asarray(E, dtype=np.float64) @ np.asarray(Phi, dtype=np.float64).T
+    return float(np.linalg.norm(g - np.eye(g.shape[0]), ord="fro"))
+
+
+def assert_dual(
+    E: np.ndarray,
+    Phi: np.ndarray,
+    *,
+    atol: float = DUAL_ATOL,
+    name: str = "E@Phi",
+    strict: bool = False,
+) -> float:
+    """Return max_ij |(E Φᵀ - I)_ij| (row convention: both (k, D)).
+
+    The entries of I are O(1), so the max-abs deviation is a relative measure of
+    the dual property. The default ``atol`` = 1e-3 holds for E, Φ constructed in
+    float64 (C^{-1} encoder: deviation ~ cond(C)^{1/2} · machine eps). Deviations
+    above ``atol`` print a warning; ``strict=True`` raises ``ValueError`` instead.
+    """
     E = np.asarray(E, dtype=np.float64)
     Phi = np.asarray(Phi, dtype=np.float64)
     g = E @ Phi.T
-    err = float(np.linalg.norm(g - np.eye(g.shape[0]), ord="fro"))
+    dev = g - np.eye(g.shape[0])
+    err = float(np.max(np.abs(dev))) if dev.size else 0.0
+    fro = float(np.linalg.norm(dev, ord="fro"))
+    msg = f"{name}: max|E Phi^T - I| = {err:.3e} (Frobenius {fro:.3e}, atol {atol:g})"
     if err > atol:
-        print(f"WARNING {name}: ||E Phi^T - I||_F = {err:.3e} > {atol:g}", flush=True)
+        if strict:
+            raise ValueError(f"dual property violated: {msg}")
+        print(f"WARNING {msg}", flush=True)
     else:
-        print(f"{name}: ||E Phi^T - I||_F = {err:.3e}", flush=True)
+        print(msg, flush=True)
     return err
 
 
@@ -78,10 +105,16 @@ def build_dual_encoder_from_sigma(
     lam: np.ndarray,
     apply_jtj: Callable[[np.ndarray], np.ndarray],
     *,
-    atol: float = 1e-2,
+    atol: float = DUAL_ATOL,
     name: str = "DIS_in E@Phi",
 ) -> np.ndarray:
-    """E = Λ^{-1}(Σ Φ)ᵀ via averaged J^*J products; assert dual property."""
+    """E = Λ^{-1}(Σ Φ)ᵀ via averaged J^*J products; report the dual residual.
+
+    Λ (MC eigenvalues of C^{1/2} Σ C^{1/2}) and ``apply_jtj`` (MC average of
+    J^*J over a state subset) are independent Monte-Carlo estimates of Σ, so
+    E Φᵀ = I holds only up to Monte-Carlo error; the residual is reported, not
+    enforced, and callers decide on a fallback.
+    """
     sigma_phi = average_sigma_phi_rows(phi_rows, apply_jtj)
     E = encoder_from_sigma_phi(sigma_phi, lam)
     assert_dual(E, phi_rows, atol=atol, name=name)
@@ -190,8 +223,9 @@ class HippylibExactPrior:
 class GridMappedExactPrior:
     """Apply exact hippylib prior ops on extraction-grid vectors via DoF map.
 
-    Used for Helmholtz DIS when ``--prior exact``: Φ = C^{1/2} ψ and
-    E = Φᵀ C^{-1} on the same grid used by AMOR.
+    Provides Φ = C^{1/2} ψ and E = Φᵀ C^{-1} with the exact BiLaplacian C on
+    the AMOR extraction grid. Not used by fit_helmholtz_dis_basis.py, whose
+    probes are whitened with the empirical LowRankPriorCov.
     """
 
     def __init__(self, prior, *, Vh_param, box, nx, grid_to_parameter_vector, extract_to_grid, vector2Function):

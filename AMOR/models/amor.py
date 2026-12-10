@@ -260,7 +260,7 @@ class ReducedBasisBlock(nn.Module):
             if not self.use_input_basis_for_decoder and self.shared_dec_basis is None:
                 raise ValueError("trainable output decoder requires shared_dec_basis")
 
-        self._enc_mass_sp = None  # scipy.sparse CSR for general M (CPU encode path)
+        self._enc_mass_sp = None  # TorchSparseMass for general sparse M
         if self.mass:
             if not hasattr(rb, "mass_matrix"):
                 raise ValueError(
@@ -271,7 +271,9 @@ class ReducedBasisBlock(nn.Module):
                 M = rb.mass_matrix(use_input_basis=self.use_input_basis_for_encoder)
                 if M is None:
                     raise RuntimeError("rb.mass_matrix() returned None")
-                object.__setattr__(self, "_enc_mass_sp", M)
+                from .mass.mesh_mass import TorchSparseMass
+
+                object.__setattr__(self, "_enc_mass_sp", TorchSparseMass(M))
                 # Row-sum buffer kept for diagnostics / legacy ckpt keys only.
                 enc_mass = np.asarray(M.sum(axis=1)).reshape(-1)
                 self.register_buffer(
@@ -474,14 +476,7 @@ class ReducedBasisBlock(nn.Module):
                     "mass=True encode requires sparse mass_matrix on the reducer "
                     "(consistent P1); diagonal-only fallback removed"
                 )
-            xc = x_centered.detach().cpu().numpy()
-            if M.shape[0] != D or M.shape[1] != D:
-                M = M[:D, :D]
-            Mx = M @ xc.T  # (D, B)
-            z_np = (enc.detach().cpu().numpy().T @ Mx).T  # (B, k)
-            z_flat = torch.from_numpy(np.asarray(z_np, dtype=np.float32)).to(
-                device=x_flat.device, dtype=x_flat.dtype
-            )
+            z_flat = M.rows_times_mass(x_centered, D) @ enc
         else:
             # On-device GEMM: bases move with the module (GPU when model on GPU).
             enc = self.enc_components_t[:D, :]
@@ -645,7 +640,7 @@ class ScalarGate(nn.Module):
 
 class AMOR(nn.Module):
     """
-    Multi-Resolution Basis Neural Operator.
+    Adaptive Modal Operator Refinement (AMOR) operator.
     
     A neural operator that learns mappings between function spaces using
     data-driven PCA bases. The architecture consists of:
@@ -683,7 +678,7 @@ class AMOR(nn.Module):
         - Output: (B, C_out, N, M) where C_out is number of output channels
     
     Example:
-        >>> from AMOR_simple import PCAReducerMultiChannel
+        >>> from AMOR.models.PCAReducer import PCAReducerMultiChannel
         >>> # Fit PCA on training data
         >>> rb = PCAReducerMultiChannel().fit(X_train, Y_train)
         >>> k_in, k_out = rb.k_from_cutoff(j_in=0.999, j_out=0.999)
@@ -861,6 +856,7 @@ class AMOR(nn.Module):
             use_batch_norm=use_batch_norm,
             add_constant_mode=add_constant_mode,
             use_factorized_weights=use_factorized_weights,
+            use_factorized_weights_auto_threshold=use_factorized_weights_auto_threshold,
             shared_enc_basis=shared_enc_basis,
             shared_dec_basis=shared_dec_basis,
             shared_fixed_basis=self.shared_fixed_basis,
@@ -1111,7 +1107,8 @@ class AMOR(nn.Module):
     def _run_block(self, block, gate, h, film_cond, recompute: bool = False):
         del recompute
         import os
-        checkpoint_blocks = os.environ.get("AMOR_BLOCK_CHECKPOINT", "1") != "0"
+        # Gradient checkpointing per block is opt-in (AMOR_BLOCK_CHECKPOINT=1).
+        checkpoint_blocks = os.environ.get("AMOR_BLOCK_CHECKPOINT", "0") != "0"
         if self.training and h.is_cuda and checkpoint_blocks:
             import torch.utils.checkpoint as ckpt
             return ckpt.checkpoint(

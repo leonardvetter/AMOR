@@ -98,6 +98,27 @@ def _pca_fit_memmap(
     return pca
 
 
+def _sample(arr_mmap: np.ndarray, i: int, stats=None) -> np.ndarray:
+    """Sample ``i`` as float32 (C, *spatial); per-channel z-score when ``stats=(mean, std)``.
+
+    ``mean``/``std`` broadcast against (1, C, *spatial); the transform matches the
+    3D datasets: (x - mean) / (std + 1e-8).
+    """
+    x = np.asarray(arr_mmap[int(i)], dtype=np.float32)
+    if stats is None:
+        return x
+    mean, std = stats
+    return ((x[np.newaxis] - mean) / (std + 1e-8))[0].astype(np.float32, copy=False)
+
+
+def _split_norm(norm):
+    """(x_stats, y_stats) from ``norm=(x_mean, x_std, y_mean, y_std)`` or (None, None)."""
+    if norm is None:
+        return None, None
+    x_mean, x_std, y_mean, y_std = norm
+    return (x_mean, x_std), (y_mean, y_std)
+
+
 class PCAReducerVolume:
     """
     Fit PCA on flattened gridded fields (N, C, *spatial).
@@ -168,8 +189,14 @@ class PCAReducerVolume:
         n_components_in: int | None = None,
         n_components_out: int | None = None,
         mmap_dir: str | Path | None = None,
+        norm=None,
     ) -> "PCAReducerVolume":
-        """Row-by-row memmap matrices; PCA keeps variance_target or exact/min mode counts."""
+        """Row-by-row memmap matrices; PCA keeps variance_target or exact/min mode counts.
+
+        ``norm=(x_mean, x_std, y_mean, y_std)`` fits the bases on per-channel
+        z-scored samples (the coordinates the model sees).
+        """
+        x_stats, y_stats = _split_norm(norm)
         if variance_target_out is None:
             variance_target_out = variance_target
         idx = np.asarray(indices, dtype=np.int64)
@@ -194,15 +221,15 @@ class PCAReducerVolume:
         mmap_dir.mkdir(parents=True, exist_ok=True)
         pid = os.getpid()
 
-        def _fill_memmap(path: Path, arr_mmap: np.ndarray, n_feat: int) -> np.memmap:
+        def _fill_memmap(path: Path, arr_mmap: np.ndarray, n_feat: int, stats) -> np.memmap:
             mm = np.memmap(path, dtype=np.float32, mode="w+", shape=(n_samples, n_feat))
             for row, sample_idx in enumerate(idx):
-                mm[row] = np.asarray(arr_mmap[int(sample_idx)], dtype=np.float32).reshape(-1)
+                mm[row] = _sample(arr_mmap, sample_idx, stats).reshape(-1)
             mm.flush()
             return mm
 
-        x_path = mmap_dir / f"ldc3d_pca_x_{pid}.dat"
-        x_mat = _fill_memmap(x_path, x_mmap, n_in)
+        x_path = mmap_dir / f"volume_pca_x_{pid}.dat"
+        x_mat = _fill_memmap(x_path, x_mmap, n_in, x_stats)
         self.pca_in = _pca_fit_memmap(
             x_mat, variance_target, min_components=min_components_in, n_components_exact=n_components_in
         )
@@ -210,8 +237,8 @@ class PCAReducerVolume:
         x_path.unlink(missing_ok=True)
         gc.collect()
 
-        y_path = mmap_dir / f"ldc3d_pca_y_{pid}.dat"
-        y_mat = _fill_memmap(y_path, y_mmap, n_out)
+        y_path = mmap_dir / f"volume_pca_y_{pid}.dat"
+        y_mat = _fill_memmap(y_path, y_mmap, n_out, y_stats)
         self.pca_out = _pca_fit_memmap(
             y_mat, variance_target_out, min_components=min_components_out, n_components_exact=n_components_out
         )
@@ -351,10 +378,10 @@ def _laplacian_eigen_rows_nd(
     return _orthonormal_rows(stacked, k)
 
 
-def _mean_from_mmap(arr_mmap: np.ndarray, indices: Sequence[int], n_feat: int) -> np.ndarray:
+def _mean_from_mmap(arr_mmap: np.ndarray, indices: Sequence[int], n_feat: int, stats=None) -> np.ndarray:
     mean = np.zeros(n_feat, dtype=np.float64)
     for sample_idx in indices:
-        mean += np.asarray(arr_mmap[int(sample_idx)], dtype=np.float64).reshape(-1)
+        mean += _sample(arr_mmap, sample_idx, stats).astype(np.float64).reshape(-1)
     mean /= max(len(indices), 1)
     return mean.astype(np.float32)
 
@@ -368,9 +395,15 @@ def fit_volume_laplacian_basis(
     *,
     laplacian_periodic: bool = False,
     random_state: Optional[int] = None,
+    norm=None,
 ) -> PCAReducerVolume:
-    """Build AMOR-compatible volume reducer from ND grid Laplacian eigenmodes."""
+    """Build AMOR-compatible volume reducer from ND grid Laplacian eigenmodes.
+
+    The reference offsets are the train means of the (per-channel z-scored when
+    ``norm=(x_mean, x_std, y_mean, y_std)``) input and output fields.
+    """
     del random_state  # deterministic geometry basis
+    x_stats, y_stats = _split_norm(norm)
     idx = list(indices)
     x0 = np.asarray(x_mmap[int(idx[0])], dtype=np.float32)
     y0 = np.asarray(y_mmap[int(idx[0])], dtype=np.float32)
@@ -382,8 +415,8 @@ def fit_volume_laplacian_basis(
 
     n_in = c_in * int(np.prod(spatial_t))
     n_out = c_out * int(np.prod(spatial_t))
-    x_mean = _mean_from_mmap(x_mmap, idx, n_in)
-    y_mean = _mean_from_mmap(y_mmap, idx, n_out)
+    x_mean = _mean_from_mmap(x_mmap, idx, n_in, x_stats)
+    y_mean = _mean_from_mmap(y_mmap, idx, n_out, y_stats)
 
     p_in = int(np.ceil(k_in / max(1, c_in)))
     p_out = int(np.ceil(k_out / max(1, c_out)))
@@ -412,8 +445,10 @@ def fit_volume_random_init_basis(
     k_out: int,
     *,
     random_state: Optional[int] = None,
+    norm=None,
 ) -> PCAReducerVolume:
     """Random orthonormal volume rows + data means (learned-basis init)."""
+    x_stats, y_stats = _split_norm(norm)
     idx = list(indices)
     x0 = np.asarray(x_mmap[int(idx[0])], dtype=np.float32)
     y0 = np.asarray(y_mmap[int(idx[0])], dtype=np.float32)
@@ -422,8 +457,8 @@ def fit_volume_random_init_basis(
     c_out = int(y0.shape[0])
     n_in = c_in * int(np.prod(spatial_t))
     n_out = c_out * int(np.prod(spatial_t))
-    x_mean = _mean_from_mmap(x_mmap, idx, n_in)
-    y_mean = _mean_from_mmap(y_mmap, idx, n_out)
+    x_mean = _mean_from_mmap(x_mmap, idx, n_in, x_stats)
+    y_mean = _mean_from_mmap(y_mmap, idx, n_out, y_stats)
     rows_in = _random_orthonormal_rows(n_in, k_in, random_state)
     rows_out = _random_orthonormal_rows(n_out, k_out, random_state)
     rb = PCAReducerVolume(random_state=random_state)

@@ -9,8 +9,11 @@ eval). Results saved incrementally per (dataset, model); interrupt-safe resume.
 Capacity by prior (sigma, rho):
 - sigma=0.1 rho=0.6 and sigma=0.2 rho=0.4: k_in=k_out=144, width=20, layers=3
 - sigma=0.4 rho=0.2: k_in=k_out=144, width=24, layers=4
-Optimizer AdamW (lr=2e-3, wd=1e-4); CosineAnnealingLR; L1 train loss.
-Split: sequential 70%/20%/10% of first num_samples (no shuffle).
+Optimizer AdamW (lr=2e-3, wd=1e-4); CosineAnnealingLR; relative L1 train loss.
+FNO from neuraloperator, n_modes=(12,12).
+Split: ``AMOR.data.splits.SPLIT_RULE`` on the first num_samples.
+Metrics: per-sample relative L1/L2 of the denormalized field (Re u, Im u),
+both channels stacked into one real vector, averaged over samples.
 """
 
 import sys
@@ -20,28 +23,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from AMOR.paths import expand  # noqa: E402
 
 import argparse
-import copy
 import gc
 import json
 import os
-import sys
 import time
 
 import numpy as np
 import pandas as pd
 import torch
-from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader, TensorDataset
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 repo_root = os.path.dirname(os.path.dirname(script_dir))
 
 from AMOR.models.amor import AMOR
-from AMOR.models.FNO_model import FNO2d
+from AMOR.models.FNO_neuralop import FNO2d
 from AMOR.models.PCANet import PCANet
 from AMOR.models.PCAReducer import PCAReducerMultiChannel
-from AMOR.data.splits import SPLIT_RULE, apply_weight_seed, seeded_split, shuffle_generator
+from AMOR.data.splits import (
+    DATA_SEED,
+    SPLIT_RULE,
+    apply_weight_seed,
+    sequential_split,
+    shuffle_generator,
+)
 from AMOR.training.loop2d import l1_loss, train_model
+from AMOR.training.protocol_timing import time_inference, timing_record
 
 HYPERPARAMETERS = {
     'fno_modes': (12, 12),
@@ -114,16 +121,6 @@ def parse_args():
     return parser.parse_args()
 
 
-
-
-def l1_loss(pred, target):
-    """Mean per-sample relative L1."""
-    batch = pred.shape[0]
-    pred = pred.reshape(batch, -1)
-    target = target.reshape(batch, -1)
-    return ((pred - target).abs().sum(1) / target.abs().sum(1).clamp_min(1e-8)).mean()
-
-
 def load_helmholtz_dataset(dataset_path, num_samples=10000):
     data = np.load(dataset_path, allow_pickle=True)
     m = data['m'][:num_samples]
@@ -138,8 +135,10 @@ def load_helmholtz_dataset(dataset_path, num_samples=10000):
 
 def evaluate_model(model, loader, device, y_mean_np, y_std_np):
     """
-    Evaluate model on a data loader.
-    Returns (rel_l1_pct, rel_l2_pct) computed on the de-normalised magnitude field.
+    Per-sample relative L1/L2 of the denormalized field, in percent.
+
+    The two output channels (Re u, Im u) of each sample are stacked into one
+    real vector: rel L1 = sum|u_pred - u| / sum|u|, rel L2 = ||u_pred - u||_2 / ||u||_2.
     """
     y_mean_t = torch.from_numpy(y_mean_np).float().to(device)
     y_std_t = torch.from_numpy(y_std_np).float().to(device)
@@ -151,28 +150,20 @@ def evaluate_model(model, loader, device, y_mean_np, y_std_np):
     with torch.no_grad():
         for xb, yb in loader:
             xb, yb = xb.to(device), yb.to(device)
-            pred = model(xb)
+            pred = model(xb) * y_std_t + y_mean_t
+            true = yb * y_std_t + y_mean_t
+            b = pred.shape[0]
+            diff = (pred - true).reshape(b, -1)
+            true = true.reshape(b, -1)
+            rel_l1 = diff.abs().sum(1) / (true.abs().sum(1) + 1e-10)
+            rel_l2 = diff.norm(dim=1) / (true.norm(dim=1) + 1e-10)
+            rel_l1_errors.append(rel_l1.cpu().numpy())
+            rel_l2_errors.append(rel_l2.cpu().numpy())
 
-            pred_denorm = pred * y_std_t + y_mean_t
-            yb_denorm = yb * y_std_t + y_mean_t
-
-            for i in range(pred_denorm.size(0)):
-                pred_mag = torch.sqrt(
-                    pred_denorm[i, 0] ** 2 + pred_denorm[i, 1] ** 2 + 1e-10
-                ).cpu().numpy()
-                true_mag = torch.sqrt(
-                    yb_denorm[i, 0] ** 2 + yb_denorm[i, 1] ** 2 + 1e-10
-                ).cpu().numpy()
-
-                l1_err = np.abs(pred_mag - true_mag).sum()
-                l1_norm = np.abs(true_mag).sum()
-                rel_l1_errors.append(l1_err / (l1_norm + 1e-10))
-
-                l2_err = np.sqrt(np.sum((pred_mag - true_mag) ** 2))
-                l2_norm = np.sqrt(np.sum(true_mag ** 2))
-                rel_l2_errors.append(l2_err / (l2_norm + 1e-10))
-
-    return np.mean(rel_l1_errors) * 100, np.mean(rel_l2_errors) * 100
+    return (
+        float(np.mean(np.concatenate(rel_l1_errors)) * 100),
+        float(np.mean(np.concatenate(rel_l2_errors)) * 100),
+    )
 
 
 def rebuild_csvs(results_dir):
@@ -206,12 +197,6 @@ def rebuild_csvs(results_dir):
 def main():
     args = parse_args()
 
-    # Ensure conda env bin is in PATH so torch.compile can find g++ for C++ codegen
-    import os as _os
-    _env_bin = _os.path.join(sys.prefix, 'bin')
-    if _env_bin not in _os.environ.get('PATH', ''):
-        _os.environ['PATH'] = _env_bin + ':' + _os.environ.get('PATH', '')
-
     if args.seed is not None:
         HYPERPARAMETERS['seed'] = int(args.seed)
     data_dir = args.data_dir or expand('${AMOR_SCRATCH_DATA}')
@@ -238,8 +223,8 @@ def main():
             train_dataset_path, HYPERPARAMETERS['num_samples']
         )
         n = len(X_full)
-        train_idx, val_idx, test_idx = seeded_split(
-            n, HYPERPARAMETERS['seed'], HYPERPARAMETERS['train_frac'], HYPERPARAMETERS['val_frac'],
+        train_idx, val_idx, test_idx = sequential_split(
+            n, HYPERPARAMETERS['train_frac'], HYPERPARAMETERS['val_frac'],
         )
         n_train, n_val = len(train_idx), len(val_idx)
         X_train, X_val, X_test = X_full[train_idx], X_full[val_idx], X_full[test_idx]
@@ -261,7 +246,7 @@ def main():
         del X_full, Y_full
         gc.collect()
 
-        shuffle_gen = shuffle_generator(HYPERPARAMETERS['seed'])
+        shuffle_gen = shuffle_generator()
         train_loader = DataLoader(
             TensorDataset(
                 torch.from_numpy(X_train).float(),
@@ -291,7 +276,7 @@ def main():
         print("Computing PCA...")
         rb = PCAReducerMultiChannel(
             bc_weight=1.0, boundary_threshold=0.1, use_boundary_weighting=False,
-            random_state=HYPERPARAMETERS['seed'],
+            random_state=DATA_SEED,
         ).fit(X_train, Y_train,
               n_components_in=model_cfg['k_in'], n_components_out=model_cfg['k_out'])
         k_in = min(model_cfg['k_in'], rb.pca_in.n_components_)
@@ -345,7 +330,7 @@ def main():
             model_factories = {args.model: model_factories[args.model]}
 
         for model_name, model_factory in model_factories.items():
-            seed_tag = f"_s{HYPERPARAMETERS['seed']}" if args.results_dir else ""
+            seed_tag = f"_s{HYPERPARAMETERS['seed']}"
             result_path = os.path.join(
                 results_dir, f"{train_dataset_type}_{model_name}{seed_tag}_results.json"
             )
@@ -368,17 +353,12 @@ def main():
                 {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"helm_{train_dataset_type}_{model_name}"),
                  "dataset": train_dataset_type, "model": model_name,
                  "params": n_params, "precision": "fp32",
-                 "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1")},
+                 "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
             ):
                 continue
 
-            try:
-                model = torch.compile(model)
-            except Exception:
-                pass  # fall back to eager mode
-
             t0 = time.time()
-            best_val_loss, best_epoch = train_model(
+            best_val_loss, best_epoch, epoch_times = train_model(
                 model, train_loader, val_loader, device, HYPERPARAMETERS
             )
             elapsed = time.time() - t0
@@ -403,6 +383,7 @@ def main():
             print(f"  Train: Rel L1={train_l1:.4f}%  Rel L2={train_l2:.4f}%")
             print(f"  Val:   Rel L1={val_l1:.4f}%  Rel L2={val_l2:.4f}%")
             print(f"  Test:  Rel L1={test_l1:.4f}%  Rel L2={test_l2:.4f}%")
+            timing = timing_record(epoch_times, time_inference(model, test_loader, device))
 
             main_result = {
                 'train_dataset': train_dataset_type,
@@ -426,10 +407,11 @@ def main():
                 'epochs': int(HYPERPARAMETERS['epochs']),
                 'data_path': train_dataset_path,
                 'split_rule': SPLIT_RULE,
-                'metric': 'denormalized |u| magnitude relative L1/L2 percent',
+                'metric': 'denormalized field (Re u, Im u) stacked, per-sample relative L1/L2 percent',
                 'n_train': int(n_train),
                 'n_val': int(n_val),
                 'n_test': int(n - n_train - n_val),
+                **timing,
             }
 
             # Cross-dataset evaluation (model already has best weights)

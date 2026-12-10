@@ -9,21 +9,20 @@ there is no host<->device basis transfer during training.
 
 Frozen capacity for sigma=0.2 rho=0.4 (from train_helmholtz.py):
   k_in=144, k_out=144, width=20, layers=3, lr=2e-3, wd=1e-4, batch=8,
-  epochs=300, patience=50, grad-clip=3.0, AdamW + CosineAnnealingLR, L1 loss.
-Only the basis is changed across the sweep.
+  epochs=300, patience=50, grad-clip=3.0, AdamW + CosineAnnealingLR,
+  relative L1 loss (``AMOR.training.loop2d``). Only the basis is changed
+  across the sweep. Split and seeding follow ``AMOR.data.splits.SPLIT_RULE``;
+  learned bases draw their random initialization from the run seed.
 
-Metrics recorded: physical (de-normalized magnitude) test rel L1 / L2,
-training time per epoch (s), inference time per sample (ms).
+Metrics recorded: test rel L1 / L2 of the denormalized field (Re u, Im u)
+stacked per sample (as in train_helmholtz.py), and the timings of
+``AMOR.training.protocol_timing``.
 """
 
 import argparse
-import copy
-import importlib.util
 import json
 import os
 import sys
-import time
-from pathlib import Path as _PathForAmor
 
 import numpy as np
 from pathlib import Path
@@ -31,7 +30,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
-from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader, TensorDataset
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +46,8 @@ from AMOR.models.PCAReducer import (  # noqa: E402
     fit_random_init_basis,
 )
 from AMOR.models.prior_cov import LowRankPriorCov  # noqa: E402
+from AMOR.training.loop2d import train_model  # noqa: E402
+from AMOR.training.protocol_timing import time_inference, timing_record  # noqa: E402
 
 LEARNED_BASIS_TYPES = ("learned_qr", "learned_cayley")
 FIXED_BASIS_TYPES = ("pca", "chebyshev", "legendre", "jacobi", "laplacian")
@@ -83,13 +83,6 @@ def _is_learned(basis_type: str) -> bool:
 
 def _learnable_param(basis_type: str) -> str:
     return basis_type.replace("learned_", "")
-
-
-def set_seed(seed: int) -> None:
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def load_helmholtz(path: str, num_samples: int):
@@ -173,96 +166,25 @@ def fit_basis(basis_type, X_train, Y_train, k_in, k_out, random_state,
     return rb
 
 
-def train(model, train_loader, val_loader, device, args):
-    model = model.to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                            weight_decay=args.weight_decay, betas=(0.9, 0.999), eps=1e-8)
-    sched = CosineAnnealingLR(opt, T_max=args.epochs, eta_min=0.0)
-    def l1(p, t):
-        batch = p.shape[0]
-        p = p.reshape(batch, -1)
-        t = t.reshape(batch, -1)
-        return ((p - t).abs().sum(1) / t.abs().sum(1).clamp_min(1e-8)).mean()
-
-    best_val = float("inf")
-    best_epoch = 0
-    best_state = copy.deepcopy(model.state_dict())
-    patience = 0
-    epochs_ran = 0
-    t0 = time.time()
-    for epoch in range(args.epochs):
-        epochs_ran = epoch + 1
-        model.train()
-        for xb, yb in train_loader:
-            xb, yb = xb.to(device), yb.to(device)
-            opt.zero_grad()
-            loss = l1(model(xb), yb)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
-            opt.step()
-        sched.step()
-
-        model.eval()
-        val_loss = 0.0
-        with torch.no_grad():
-            for xb, yb in val_loader:
-                xb, yb = xb.to(device), yb.to(device)
-                val_loss += l1(model(xb), yb).item() * xb.size(0)
-        val_loss /= len(val_loader.dataset)
-
-        if val_loss < best_val:
-            best_val, best_epoch = val_loss, epoch
-            best_state = copy.deepcopy(model.state_dict())
-            patience = 0
-        else:
-            patience += 1
-        if patience >= args.early_stopping_patience:
-            print(f"  Early stop @ epoch {epoch+1} (best {best_epoch+1})")
-            break
-        if epoch == 0 or (epoch + 1) % 10 == 0:
-            print(f"  epoch {epoch+1}/{args.epochs} val={val_loss:.6f}", flush=True)
-    train_time = time.time() - t0
-    model.load_state_dict(best_state)
-    return best_val, best_epoch + 1, epochs_ran, train_time
-
-
 @torch.no_grad()
 def eval_rel(model, loader, device, y_mean, y_std):
-    """De-normalized |u| magnitude rel L1 / L2 (%), the physical Helmholtz metric."""
+    """Per-sample rel L1 / L2 (%) of the denormalized field, (Re u, Im u) stacked."""
     ym = torch.from_numpy(y_mean).float().to(device)
     ys = torch.from_numpy(y_std).float().to(device)
     model.eval()
     l1s, l2s = [], []
     for xb, yb in loader:
         xb, yb = xb.to(device), yb.to(device)
-        pd = model(xb) * ys + ym
-        gt = yb * ys + ym
-        pm = torch.sqrt(pd[:, 0] ** 2 + pd[:, 1] ** 2 + 1e-10)
-        tm = torch.sqrt(gt[:, 0] ** 2 + gt[:, 1] ** 2 + 1e-10)
-        diff = (pm - tm).reshape(pm.size(0), -1)
-        tmf = tm.reshape(tm.size(0), -1)
-        l1s.append((diff.abs().sum(1) / (tmf.abs().sum(1) + 1e-10)).cpu())
-        l2s.append((diff.norm(dim=1) / (tmf.norm(dim=1) + 1e-10)).cpu())
+        pred = model(xb) * ys + ym
+        true = yb * ys + ym
+        b = pred.size(0)
+        diff = (pred - true).reshape(b, -1)
+        true = true.reshape(b, -1)
+        l1s.append((diff.abs().sum(1) / (true.abs().sum(1) + 1e-10)).cpu())
+        l2s.append((diff.norm(dim=1) / (true.norm(dim=1) + 1e-10)).cpu())
     l1 = torch.cat(l1s).mean().item() * 100
     l2 = torch.cat(l2s).mean().item() * 100
     return l1, l2
-
-
-@torch.no_grad()
-def measure_inference_ms(model, loader, device, n_warmup=2, n_iter=5):
-    model.eval()
-    xb = next(iter(loader))[0].to(device)
-    bs = xb.size(0)
-    for _ in range(n_warmup):
-        model(xb)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.time()
-    for _ in range(n_iter):
-        model(xb)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    return (time.time() - t0) / (n_iter * bs) * 1000.0
 
 
 def main():
@@ -280,7 +202,6 @@ def main():
     p.add_argument("--early_stopping_patience", type=int, default=50)
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--random_state", type=int, default=42)
     p.add_argument("--laplacian_periodic", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--jacobi_alpha", type=float, default=1.0)
     p.add_argument("--jacobi_beta", type=float, default=1.0)
@@ -309,19 +230,19 @@ def main():
         args.checkpoint_dir = expand(f"${{AMOR_SCRATCH_DATA}}/helmholtz_{args.variant}_basis")  # rename path on a different cluster
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     tag = args.tag or args.basis_type
-    metrics_path = os.path.join(args.checkpoint_dir, f"amor_helmholtz_{args.variant}_{tag}_metrics.json")
+    metrics_path = os.path.join(args.checkpoint_dir, f"amor_helmholtz_{args.variant}_{tag}_s{args.seed}_metrics.json")
     if args.skip_if_exists and os.path.isfile(metrics_path):
         print(f"Skip: {metrics_path} exists")
         return
 
     device = torch.device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
     print(f"Device: {device} | variant={args.variant} | basis={args.basis_type}")
-    from AMOR.data.splits import apply_weight_seed, seeded_split, shuffle_generator
+    from AMOR.data.splits import DATA_SEED, SPLIT_RULE, apply_weight_seed, sequential_split, shuffle_generator
 
     data_path = os.path.join(args.data_dir, VARIANT_FILE[args.variant])
     X, Y = load_helmholtz(data_path, args.num_samples)
     n = len(X)
-    tr_i, va_i, te_i = seeded_split(n, args.seed)
+    tr_i, va_i, te_i = sequential_split(n)
     Xtr, Xval, Xte = X[tr_i], X[va_i], X[te_i]
     Ytr, Yval, Yte = Y[tr_i], Y[va_i], Y[te_i]
 
@@ -335,14 +256,14 @@ def main():
     def loader(Xa, Ya, shuffle):
         return DataLoader(TensorDataset(torch.from_numpy(Xa), torch.from_numpy(Ya)),
                           batch_size=args.batch_size, shuffle=shuffle, num_workers=0,
-                          generator=shuffle_generator(args.seed) if shuffle else None)
+                          generator=shuffle_generator() if shuffle else None)
     train_loader = loader(Xtr, Ytr, True)
     val_loader = loader(Xval, Yval, False)
     test_loader = loader(Xte, Yte, False)
 
     print(f"Fitting basis '{args.basis_type}' (k_in={k_in}, k_out={k_out})...")
     learned_basis = _is_learned(args.basis_type)
-    basis_seed = args.seed
+    basis_seed = args.seed if learned_basis else DATA_SEED
     rb = fit_basis(args.basis_type, Xtr, Ytr, k_in, k_out, basis_seed,
                    args.laplacian_periodic, args.jacobi_alpha, args.jacobi_beta,
                    dis_rows_path=args.dis_rows_path)
@@ -372,19 +293,26 @@ def main():
         {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"helm_{args.variant}_AMOR_{tag}"),
          "dataset": args.variant, "model": "AMOR", "basis": args.basis_type,
          "params": n_params, "precision": "fp32",
-         "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1")},
+         "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
     ):
         return
 
-    best_val, best_epoch, epochs_ran, train_time = train(model, train_loader, val_loader, device, args)
-    sec_per_epoch = train_time / max(1, epochs_ran)
+    hp = {
+        "lr": args.lr, "weight_decay": args.weight_decay, "epochs": args.epochs,
+        "max_grad_norm": args.max_grad_norm, "early_stopping_patience": args.early_stopping_patience,
+        "early_stopping_min_delta": 0.0,
+    }
+    best_val, best_epoch, epoch_times = train_model(model, train_loader, val_loader, device, hp)
+    best_epoch += 1
+    epochs_ran = len(epoch_times)
 
     test_l1, test_l2 = eval_rel(model, test_loader, device, y_mean_c, y_std_c)
     val_l1, val_l2 = eval_rel(model, val_loader, device, y_mean_c, y_std_c)
-    infer_ms = measure_inference_ms(model, test_loader, device)
+    timing = timing_record(epoch_times, time_inference(model, test_loader, device))
 
     print(f"TEST rel L1={test_l1:.4f}%  rel L2={test_l2:.4f}%")
-    print(f"train {sec_per_epoch:.2f} s/epoch ({epochs_ran} epochs) | inference {infer_ms:.4f} ms/sample")
+    print(f"train {timing['train_sec_per_epoch']:.2f} s/epoch ({epochs_ran} epochs) | "
+          f"inference {timing['inference_ms_per_sample']:.4f} ms/sample")
 
     summary = {
         "dataset": f"helmholtz_{args.variant}",
@@ -401,16 +329,18 @@ def main():
         "epochs_ran": epochs_ran, "best_epoch": best_epoch,
         "test_rel_l1": test_l1, "test_rel_l2": test_l2,
         "val_rel_l1": val_l1, "val_rel_l2": val_l2,
-        "train_sec_per_epoch": sec_per_epoch,
-        "inference_ms_per_sample": infer_ms,
-        "training_time_sec": train_time,
+        "best_val_loss": float(best_val),
+        "seed": args.seed,
+        "split_rule": SPLIT_RULE,
+        "metric": "denormalized field (Re u, Im u) stacked, per-sample relative L1/L2 percent",
+        **timing,
         "num_params": n_params,
         "laplacian_periodic": args.laplacian_periodic,
         "jacobi_alpha": args.jacobi_alpha, "jacobi_beta": args.jacobi_beta,
     }
     with open(metrics_path, "w") as f:
         json.dump(summary, f, indent=2)
-    ckpt = os.path.join(args.checkpoint_dir, f"amor_helmholtz_{args.variant}_{tag}_best.pt")
+    ckpt = os.path.join(args.checkpoint_dir, f"amor_helmholtz_{args.variant}_{tag}_s{args.seed}_best.pt")
     torch.save({"model_state_dict": model.state_dict(), **summary}, ckpt)
     print(f"Saved metrics: {metrics_path}\nSaved ckpt: {ckpt}")
 

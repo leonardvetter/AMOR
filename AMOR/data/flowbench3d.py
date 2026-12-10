@@ -1,8 +1,24 @@
-"""FlowBench 3D LDC data utilities (mmap-friendly, geometry-aware splits)."""
+"""FlowBench 3D LDC data utilities (memory-mapped arrays, geometry splits).
+
+The published archives ``LDC_3d_X.npz`` (1000, 2, 128, 128, 128) and
+``LDC_3d_Y.npz`` (1000, 4, 128, 128, 128) are deflate-compressed, so
+``np.load(..., mmap_mode="r")`` cannot memory-map them and would decompress
+the full arrays into RAM (about 17 GB and 34 GB, float32). ``open_flowbench_mmap``
+extracts each archive member once to ``.npy`` files in a cache directory and
+memory-maps those.
+
+Input channel 0 is the geometry field (100 distinct fields); input channel 1
+is a spatially constant Reynolds number (integer values 10-997). Each geometry
+appears with 10 Reynolds numbers. ``geometry_split`` assigns whole geometries
+(identified by the content of channel 0) to train/validation/test.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 import sys
+import zipfile
 
 from pathlib import Path
 
@@ -11,15 +27,16 @@ from AMOR.paths import expand  # noqa: E402
 
 import json
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, Sequence, Tuple
 
 import numpy as np
 from torch.utils.data import DataLoader, Dataset
 
 
-SCRATCH_ROOT = Path(expand("${AMOR_SCRATCH}"))
-DEFAULT_DATA_DIR = SCRATCH_ROOT / "data/FlowBench/LDC_NS_3D"
-DEFAULT_RESULTS_DIR = SCRATCH_ROOT / "flowbench_ldc3d_model_comparison"
+DEFAULT_DATA_DIR = Path(expand("${AMOR_SCRATCH_DATA}/FlowBench/LDC_NS_3D"))
+DEFAULT_RESULTS_DIR = Path(expand("${AMOR_SCRATCH}/flowbench_ldc3d_model_comparison"))
+DEFAULT_SPLIT_SEED = 42
+GEOMETRY_IDS_FILE = "LDC_3d_geometry_ids.npy"
 
 
 @dataclass
@@ -40,29 +57,76 @@ class NormStats:
     y_std: np.ndarray
 
 
-def open_flowbench_mmap(data_dir: Path | str = DEFAULT_DATA_DIR):
+def default_cache_dir(data_dir: Path | str) -> Path:
+    return Path(str(Path(data_dir)) + "_npy")
+
+
+def _extract_npz_member(npz_path: Path, out_path: Path, member: str = "data.npy") -> None:
+    """Stream-decompress one ``.npy`` member of an ``.npz`` archive to ``out_path``."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    with zipfile.ZipFile(npz_path) as zf, zf.open(member) as src, open(tmp, "wb") as dst:
+        shutil.copyfileobj(src, dst, length=64 * 1024 * 1024)
+    tmp.replace(out_path)
+
+
+def open_flowbench_mmap(data_dir: Path | str = DEFAULT_DATA_DIR, cache_dir: Path | str | None = None):
+    """Return read-only memory maps (X, Y) of the LDC arrays.
+
+    ``.npy`` files are taken from ``cache_dir`` (default ``<data_dir>_npy``) and
+    extracted there from ``<data_dir>/LDC_3d_{X,Y}.npz`` when missing.
+    """
     data_dir = Path(data_dir)
-    x_path = data_dir / "LDC_3d_X.npz"
-    y_path = data_dir / "LDC_3d_Y.npz"
-    for p in (x_path, y_path):
-        if not p.exists():
-            raise FileNotFoundError(f"Missing {p}")
-    x_npz = np.load(x_path, mmap_mode="r")
-    y_npz = np.load(y_path, mmap_mode="r")
-    return x_npz["data"], y_npz["data"]
+    cache = Path(cache_dir) if cache_dir is not None else default_cache_dir(data_dir)
+    arrays = []
+    for name in ("LDC_3d_X", "LDC_3d_Y"):
+        npy = cache / f"{name}.npy"
+        if not npy.exists():
+            npz = data_dir / f"{name}.npz"
+            if not npz.exists():
+                raise FileNotFoundError(f"Missing {npz} and {npy}")
+            print(f"extracting {npz} -> {npy}", flush=True)
+            _extract_npz_member(npz, npy)
+        arrays.append(np.load(npy, mmap_mode="r"))
+    return arrays[0], arrays[1]
 
 
-def geometry_ids(x_mmap: np.ndarray) -> np.ndarray:
-    """Per-sample geometry tag from channel 1 (constant field)."""
+def reynolds_numbers(x_mmap: np.ndarray) -> np.ndarray:
+    """Per-sample Reynolds number from input channel 1 (spatially constant)."""
     return np.asarray(x_mmap[:, 1, 0, 0, 0], dtype=np.float64)
+
+
+def geometry_ids(x_mmap: np.ndarray, cache_dir: Path | str | None = None) -> np.ndarray:
+    """Integer geometry id per sample: index of the distinct channel-0 field.
+
+    Ids are assigned in order of first appearance of each distinct field
+    (SHA-1 of the float32 bytes). With ``cache_dir`` the ids are stored in and
+    read from ``GEOMETRY_IDS_FILE``.
+    """
+    cache_path = Path(cache_dir) / GEOMETRY_IDS_FILE if cache_dir is not None else None
+    if cache_path is not None and cache_path.exists():
+        ids = np.load(cache_path)
+        if ids.shape[0] == x_mmap.shape[0]:
+            return ids
+    first_seen: dict = {}
+    ids = np.empty(x_mmap.shape[0], dtype=np.int64)
+    for i in range(x_mmap.shape[0]):
+        field = np.ascontiguousarray(np.asarray(x_mmap[i, 0], dtype=np.float32))
+        key = hashlib.sha1(field.tobytes()).hexdigest()
+        ids[i] = first_seen.setdefault(key, len(first_seen))
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cache_path, ids)
+    return ids
 
 
 def geometry_split(
     geom_per_sample: np.ndarray,
     train_frac: float = 0.7,
     val_frac: float = 0.2,
-    seed: int = 42,
+    seed: int = DEFAULT_SPLIT_SEED,
 ) -> FlowBenchSplit:
+    """Assign whole geometries to train/val/test (fractions of distinct geometries)."""
     unique_geoms = np.unique(geom_per_sample)
     rng = np.random.default_rng(seed)
     unique_geoms = unique_geoms.copy()
@@ -80,7 +144,7 @@ def geometry_split(
     test_set = set(test_geoms.tolist())
 
     train_idx, val_idx, test_idx = [], [], []
-    for i, g in enumerate(geom_per_sample):
+    for i, g in enumerate(geom_per_sample.tolist()):
         if g in train_set:
             train_idx.append(i)
         elif g in val_set:
@@ -147,19 +211,6 @@ def compute_norm_stats(
     x_mean, x_std = _online_mean_std(x_mmap, train_idx)
     y_mean, y_std = _online_mean_std(y_mmap, train_idx)
     return x_mean, x_std, y_mean, y_std
-
-
-def load_samples_for_pca(
-    arr_mmap: np.ndarray,
-    indices: Sequence[int],
-    max_samples: int | None = None,
-    seed: int = 42,
-) -> np.ndarray:
-    idx = np.asarray(indices, dtype=np.int64)
-    if max_samples is not None and len(idx) > max_samples:
-        rng = np.random.default_rng(seed)
-        idx = np.sort(rng.choice(idx, size=max_samples, replace=False))
-    return np.stack([np.asarray(arr_mmap[i]) for i in idx], axis=0)
 
 
 class FlowBenchLDC3DDataset(Dataset):

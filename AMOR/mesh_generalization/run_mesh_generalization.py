@@ -1,197 +1,165 @@
 #!/usr/bin/env python3
 """
-Test mesh generalization: evaluate models trained on one resolution
-on different resolutions using various transfer methods.
+Zero-shot mesh transfer of a trained nonlinear-diffusion operator.
+
+Default protocol (strategy ``dual_pinv``): one AMOR model trained on the
+nonlinear diffusion dataset (length scales (l_m, l_f) = (0.3, 0.2), first
+10000 samples of ``nonlinear_fvar_5_flen_0.2_mvar_1_mlen_0.3_big.npz``,
+sequential 70/20/10 split, n_s = 7000 training samples, native grid 100x100)
+is transferred without retraining to other grids by bilinearly interpolating
+the decoder modes, B = P Phi_1, and using the dual encoder, which for equal
+weights is E = (B^T B)^{-1} B^T = pinv(B). Every sample of each
+``..._res{N}.npz`` file is a test sample. Inputs and targets are z-scored per
+channel with the training-split statistics of the native grid. Errors are
+per-sample relative L1/L2 of the denormalized fields (sum|pred-true| /
+sum|true| over the flattened field, then the mean over samples), in percent.
+
+Optional strategies ``algebraic``, ``l2_sparse``, ``l2_dense``,
+``pseudoinverse`` and ``weighted_pseudoinverse`` evaluate the model on the
+native grid (bilinearly resampled input) and transfer each predicted field to
+the target grid with a P1 finite-element operator.
 """
 
 import sys
-
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from AMOR.paths import expand  # noqa: E402
 
-import os
-import sys
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset
-import json
-import copy
-from typing import Dict, Tuple, List, Optional
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
-import scipy.linalg as la
+import argparse  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+from functools import lru_cache  # noqa: E402
+from typing import Dict, Tuple  # noqa: E402
 
-# Script lives at AMOR/mesh_generalization/; repo root is three levels up.
-repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, repo_root)
-sys.path.insert(0, os.path.join(repo_root, 'AMOR', 'models'))
+import numpy as np  # noqa: E402
+import scipy.linalg as la  # noqa: E402
+import scipy.sparse as sp  # noqa: E402
+import scipy.sparse.linalg as spla  # noqa: E402
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from sklearn.decomposition import PCA  # noqa: E402
+from torch.utils.data import DataLoader, TensorDataset  # noqa: E402
 
-from AMOR.models.amor import AMOR
-from AMOR.models.FNO_model import FNO2d
-from AMOR.models.PCANet import PCANet
-from AMOR.models.PCAReducer import PCAReducerMultiChannel
+from AMOR.data.splits import (  # noqa: E402
+    DATA_SEED,
+    SPLIT_RULE,
+    apply_weight_seed,
+    sequential_split,
+    shuffle_generator,
+)
+from AMOR.models.amor import AMOR  # noqa: E402
+from AMOR.models.FNO_neuralop import FNO2d  # noqa: E402
+from AMOR.models.PCANet import PCANet  # noqa: E402
+from AMOR.models.PCAReducer import PCAReducerMultiChannel  # noqa: E402
+from AMOR.training.loop2d import train_model  # noqa: E402
+
+DATASET_TAG = "fvar_5_flen_0.2_mvar_1_mlen_0.3"
+DEFAULT_DATA_PATH = f"${{AMOR_SCRATCH_DATA}}/nonlinear_{DATASET_TAG}_big.npz"
+DEFAULT_RES_TEMPLATE = f"${{AMOR_SCRATCH_DATA}}/nonlinear_{DATASET_TAG}_res{{res}}.npz"
+DEFAULT_CHECKPOINT_DIR = "${AMOR_SCRATCH_DATA}/nonlinear_model_comparison"
+DEFAULT_RESULTS_DIR = "${AMOR_SCRATCH_DATA}/mesh_generalization"
+CHECKPOINT_NAME = DATASET_TAG + "_{model}_s{seed}_model.pt"
+
+MODELS = ("AMOR", "FNO", "PCANet")
+FEM_STRATEGIES = ("algebraic", "l2_sparse", "l2_dense", "pseudoinverse", "weighted_pseudoinverse")
+STRATEGIES = ("dual_pinv",) + FEM_STRATEGIES
+
+# Same values as AMOR/scripts/train_nonlinear_diffusion.py; used only when a
+# missing checkpoint is trained here (--train_if_missing).
+HYPERPARAMETERS = {
+    'layers': 4,
+    'width': 24,
+    'k': 144,
+    'fno_modes': (12, 12),
+    'pcanet_hidden': 1024,
+    'pcanet_depth': 5,
+    'lr': 2e-3,
+    'weight_decay': 1e-4,
+    'max_grad_norm': 3.0,
+    'epochs': 300,
+    'early_stopping_patience': 50,
+    'early_stopping_min_delta': 0.0,
+    'batch_size': 32,
+}
+
+METRIC_NAME = (
+    "per-sample relative L1/L2 of denormalized fields (training-split per-channel "
+    "z-score undone), mean over samples"
+)
+NORMALIZATION = "per-channel z-score, mean/std over (sample, x, y) of the native training split, std + 1e-8"
 
 
-def load_dataset(data_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Load dataset from .npz file."""
+# ============================================================
+# Data, normalization, metric
+# ============================================================
+
+def load_dataset(data_path: str, num_samples=None) -> Tuple[np.ndarray, np.ndarray]:
+    """Load (f, m) -> u from .npz: X (N, 2, H, W), Y (N, 1, H, W), float32."""
     data = np.load(data_path, allow_pickle=True)
-    f = data['f'].astype(np.float32)
-    m = data['m'].astype(np.float32)
-    u = data['u'].astype(np.float32)
-    
-    # Stack f and m as input channels: (N, 2, H, W)
+    sl = slice(None) if num_samples is None else slice(0, int(num_samples))
+    f = np.asarray(data['f'][sl], dtype=np.float32)
+    m = np.asarray(data['m'][sl], dtype=np.float32)
+    u = np.asarray(data['u'][sl], dtype=np.float32)
     X = np.stack([f, m], axis=1)
-    Y = u[:, None, :, :]  # (N, 1, H, W)
-    
+    Y = u[:, None, :, :]
     return X, Y
 
 
-def normalize_data(X_train: np.ndarray, Y_train: np.ndarray, 
-                   X_val: np.ndarray, Y_val: np.ndarray) -> Tuple:
-    """Normalize data using training statistics."""
-    x_mean = X_train.mean()
-    x_std = X_train.std()
-    y_mean = Y_train.mean()
-    y_std = Y_train.std()
-    
-    X_train_norm = (X_train - x_mean) / (x_std + 1e-8)
-    Y_train_norm = (Y_train - y_mean) / (y_std + 1e-8)
-    X_val_norm = (X_val - x_mean) / (x_std + 1e-8)
-    Y_val_norm = (Y_val - y_mean) / (y_std + 1e-8)
-    
-    return (X_train_norm, Y_train_norm, X_val_norm, Y_val_norm,
-            x_mean, x_std, y_mean, y_std)
+def channel_stats(X_train: np.ndarray, Y_train: np.ndarray):
+    """Per-channel mean and std (+1e-8) over axes (0, 2, 3), shape (1, C, 1, 1)."""
+    x_mean = X_train.mean(axis=(0, 2, 3), keepdims=True)
+    x_std = X_train.std(axis=(0, 2, 3), keepdims=True) + 1e-8
+    y_mean = Y_train.mean(axis=(0, 2, 3), keepdims=True)
+    y_std = Y_train.std(axis=(0, 2, 3), keepdims=True) + 1e-8
+    return x_mean, x_std, y_mean, y_std
 
 
-def train_model(model, train_loader, val_loader, epochs=300, lr=2e-3,
-                weight_decay=1e-4, max_grad_norm=3.0, device='cuda',
-                checkpoint_path=None, early_stopping_patience=50):
-    """Train model with same hyperparameters as notebook."""
-    model = model.to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=lr,
-        weight_decay=weight_decay
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=epochs, eta_min=0.0
-    )
-    def _rel_l1(pred, target):
-        batch = pred.shape[0]
-        pred = pred.reshape(batch, -1)
-        target = target.reshape(batch, -1)
-        return ((pred - target).abs().sum(1) / target.abs().sum(1).clamp_min(1e-8)).mean()
-    criterion = _rel_l1
-    
-    best_val_loss = float('inf')
-    best_epoch = 0
-    patience_counter = 0
-    best_model_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    train_losses = []
-    val_losses = []
-    best_model_state = copy.deepcopy(model.state_dict())
+def relative_errors_percent(Y_pred_n: np.ndarray, Y_true_n: np.ndarray,
+                            y_mean=None, y_std=None) -> Dict[str, float]:
+    """Mean per-sample relative L1/L2 (percent) of denormalized fields.
 
-    for epoch in range(epochs):
-        # Training
-        model.train()
-        train_loss = 0.0
-        for x, y in train_loader:
-            try:
-                x, y = x.to(device), y.to(device)
-                optimizer.zero_grad()
-                pred = model(x)
-                loss = criterion(pred, y)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                optimizer.step()
-                train_loss += loss.item()
-            except RuntimeError as e:
-                if "out of memory" in str(e).lower():
-                    torch.cuda.empty_cache()
-                    raise RuntimeError("CUDA OOM during training")
-                raise
-        train_loss /= len(train_loader)
-        train_losses.append(train_loss)
-        
-        # Validation
-        model.eval()
-        val_loss = 0.0
-        with torch.no_grad():
-            for x, y in val_loader:
-                x, y = x.to(device), y.to(device)
-                pred = model(x)
-                loss = criterion(pred, y)
-                val_loss += loss.item()
-        val_loss /= len(val_loader)
-        val_losses.append(val_loss)
-        
-        scheduler.step()
-        
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_epoch = epoch
-            patience_counter = 0
-            best_model_state = copy.deepcopy(model.state_dict())
-            if checkpoint_path:
-                torch.save({
-                    'epoch': epoch,
-                    'model_state_dict': model.state_dict(),
-                    'optimizer_state_dict': optimizer.state_dict(),
-                    'val_loss': val_loss,
-                }, checkpoint_path)
-        else:
-            patience_counter += 1
-
-        if patience_counter >= early_stopping_patience:
-            print(f"Early stopping at epoch {epoch+1} (patience={early_stopping_patience})")
-            break
-
-        if (epoch + 1) % 50 == 0:
-            print(f"[{epoch+1:03d}/{epochs}] train={train_loss:.4e} val={val_loss:.4e} "
-                  f"lr={scheduler.get_last_lr()[0]:.2e} (best: {best_val_loss:.4e} @ epoch {best_epoch+1})")
-    model.load_state_dict(best_model_state)
-    model.load_state_dict(best_model_state)
-    return train_losses, val_losses, best_val_loss
+    Inputs are normalized fields (N, C, H, W); per-channel statistics broadcast
+    over any grid. With ``y_mean``/``y_std`` None the fields are used as given.
+    """
+    pred = np.asarray(Y_pred_n, dtype=np.float64)
+    true = np.asarray(Y_true_n, dtype=np.float64)
+    if y_std is not None:
+        pred = pred * y_std + y_mean
+        true = true * y_std + y_mean
+    n = pred.shape[0]
+    diff = (pred - true).reshape(n, -1)
+    true = true.reshape(n, -1)
+    rel_l1 = np.abs(diff).sum(1) / (np.abs(true).sum(1) + 1e-10)
+    rel_l2 = np.linalg.norm(diff, axis=1) / (np.linalg.norm(true, axis=1) + 1e-10)
+    return {'rel_l1': float(rel_l1.mean() * 100.0), 'rel_l2': float(rel_l2.mean() * 100.0)}
 
 
-def compute_relative_errors(Y_pred: np.ndarray, Y_true: np.ndarray, eps: float = 1e-12) -> Dict[str, float]:
-    """Compute relative L1 and relative L2 errors."""
-    diff = np.abs(Y_pred - Y_true)
-    abs_true = np.abs(Y_true)
-    rel_l1 = float(np.mean(diff) / (np.mean(abs_true) + eps))
-    mse = np.mean((Y_pred - Y_true) ** 2)
-    rms_true = np.sqrt(np.mean(Y_true ** 2)) + eps
-    rel_l2 = float(np.sqrt(mse) / rms_true)
-    return {'rel_l1': rel_l1, 'rel_l2': rel_l2}
-
-
-def evaluate_model(model, test_loader, device='cuda') -> Dict[str, float]:
-    """Evaluate model on test set; returns dict with rel_l1 and rel_l2."""
+def _predict(model, X: np.ndarray, device, batch_size: int) -> np.ndarray:
+    loader = DataLoader(TensorDataset(torch.from_numpy(np.ascontiguousarray(X)).float()),
+                        batch_size=batch_size, shuffle=False)
     model.eval()
-    all_pred, all_true = [], []
+    preds = []
     with torch.no_grad():
-        for x, y in test_loader:
-            x, y = x.to(device), y.to(device)
-            pred = model(x)
-            all_pred.append(pred.cpu().numpy())
-            all_true.append(y.cpu().numpy())
-    Y_pred = np.concatenate(all_pred, axis=0)
-    Y_true = np.concatenate(all_true, axis=0)
-    return compute_relative_errors(Y_pred, Y_true)
+        for (xb,) in loader:
+            preds.append(model(xb.to(device)).cpu().numpy())
+    return np.concatenate(preds, axis=0)
+
+
+def evaluate_model(model, X_n: np.ndarray, Y_n: np.ndarray, device, y_mean=None, y_std=None,
+                   batch_size: int = 16) -> Dict[str, float]:
+    """Per-sample denormalized relative L1/L2 (percent) on normalized arrays."""
+    return relative_errors_percent(_predict(model, X_n, device, batch_size), Y_n, y_mean, y_std)
 
 
 # ============================================================
 # P1 FEM utilities for mesh-to-mesh transfer
-# Exact strategies from scratch/fenics_mesh_transfer_demo_no_dolfin.py:
 #   A. Algebraic transfer / prolongation matrix
-#   B. Target-space L² projection (sparse solve)
-#   C. Same L² projection, dense scipy solve
+#   B. Target-space L2 projection (sparse solve)
+#   C. Same L2 projection, dense scipy solve
 #   D. Oversampled least-squares / pseudoinverse fit
 #   D+. Weighted variant of D
+# Field-independent matrices are cached per grid size.
 # ============================================================
 
 def _make_mesh(n):
@@ -243,7 +211,7 @@ def _eval_p1_batch(nodes, tris, n_mesh, coeffs, pts):
 
 
 def _assemble_mass(nodes, tris):
-    """Consistent P1 mass matrix M_ij = ∫ φ_i φ_j dx."""
+    """Consistent P1 mass matrix M_ij = int phi_i phi_j dx."""
     N = len(nodes)
     rows, cols, vals = [], [], []
     for tri in tris:
@@ -257,7 +225,7 @@ def _assemble_mass(nodes, tris):
 
 
 def _assemble_rhs(nodes_t, tris_t, nodes_s, tris_s, n_s, coeffs_s):
-    """RHS for L² projection: b_i = ∫ u_s(x) φ_i^(t)(x) dx (3-pt edge-midpoint quadrature)."""
+    """RHS for L2 projection: b_i = int u_s(x) phi_i^(t)(x) dx (3-pt edge-midpoint quadrature)."""
     b = np.zeros(len(nodes_t))
     for tri in tris_t:
         v = nodes_t[tri]
@@ -278,7 +246,7 @@ def _assemble_rhs(nodes_t, tris_t, nodes_s, tris_s, n_s, coeffs_s):
 
 
 def _create_transfer_matrix(nodes_s, tris_s, n_s, nodes_t):
-    """Prolongation matrix P (n_t × n_s): P[i,j] = barycentric weight of source node j for target node i."""
+    """Prolongation matrix P (n_t x n_s): P[i,j] = barycentric weight of source node j for target node i."""
     nt, ns = len(nodes_t), len(nodes_s)
     rows, cols, vals = [], [], []
     for i, (x, y) in enumerate(nodes_t):
@@ -290,12 +258,50 @@ def _create_transfer_matrix(nodes_s, tris_s, n_s, nodes_t):
     return sp.csr_matrix((vals, (rows, cols)), shape=(nt, ns))
 
 
+@lru_cache(maxsize=None)
 def _grid_to_mesh(n):
-    """Treat n×n pixel grid as a P1 mesh: make_mesh(n-1) gives n^2 nodes, one per pixel."""
+    """Treat n x n pixel grid as a P1 mesh: make_mesh(n-1) gives n^2 nodes, one per pixel."""
     return _make_mesh(n - 1)
 
 
-def _apply_transfer(model, X_test, Y_test, n_train, transfer_fn, device, batch_size):
+@lru_cache(maxsize=None)
+def _cached_transfer_matrix(n_src, n_tgt):
+    nodes_s, tris_s, ns = _grid_to_mesh(n_src)
+    nodes_t, _, _ = _grid_to_mesh(n_tgt)
+    return _create_transfer_matrix(nodes_s, tris_s, ns, nodes_t)
+
+
+@lru_cache(maxsize=None)
+def _cached_mass(n):
+    nodes, tris, _ = _grid_to_mesh(n)
+    return _assemble_mass(nodes, tris)
+
+
+@lru_cache(maxsize=None)
+def _cached_sampling(n_src, n_tgt, nx_samp):
+    """Sample points, source-mesh point locations, and target sampling matrix S_t (dense)."""
+    nodes_t, tris_t, nt = _grid_to_mesh(n_tgt)
+    xx = np.linspace(0.0, 1.0, nx_samp)
+    pts = np.array([[x, y] for y in xx for x in xx])
+    n_dofs = len(nodes_t)
+    rows_S, cols_S, vals_S = [], [], []
+    for q, (x, y) in enumerate(pts):
+        x = _clamp(x); y = _clamp(y)
+        tid = _find_tri(nt, x, y); tri = tris_t[tid]; lm = _bary(nodes_t[tri], x, y)
+        for k in range(3):
+            rows_S.append(q); cols_S.append(tri[k]); vals_S.append(float(lm[k]))
+    S_t = sp.csr_matrix((vals_S, (rows_S, cols_S)), shape=(len(pts), n_dofs)).toarray()
+    return pts, S_t
+
+
+@lru_cache(maxsize=None)
+def _cached_sampling_pinv(n_src, n_tgt, nx_samp):
+    _, S_t = _cached_sampling(n_src, n_tgt, nx_samp)
+    return la.pinv(S_t)
+
+
+def _apply_transfer(model, X_test, Y_test, n_train, transfer_fn, device, batch_size,
+                    y_mean=None, y_std=None):
     """Run model at n_train resolution (bilinear input), apply FEM transfer_fn to each output field."""
     n_test = X_test.shape[-1]
     if n_test != n_train:
@@ -305,14 +311,7 @@ def _apply_transfer(model, X_test, Y_test, n_train, transfer_fn, device, batch_s
     else:
         X_in = X_test
 
-    model.eval()
-    loader = DataLoader(TensorDataset(torch.from_numpy(X_in).float()),
-                        batch_size=batch_size, shuffle=False)
-    preds = []
-    with torch.no_grad():
-        for (xb,) in loader:
-            preds.append(model(xb.to(device)).cpu().numpy())
-    Y_pred_train = np.concatenate(preds, axis=0)  # (N, C, n_train, n_train)
+    Y_pred_train = _predict(model, X_in, device, batch_size)  # (N, C, n_train, n_train)
 
     if n_test == n_train:
         Y_pred = Y_pred_train
@@ -323,131 +322,92 @@ def _apply_transfer(model, X_test, Y_test, n_train, transfer_fn, device, batch_s
             for c in range(C):
                 Y_pred[i, c] = transfer_fn(Y_pred_train[i, c], n_train, n_test)
 
-    return compute_relative_errors(Y_pred, Y_test)
+    return relative_errors_percent(Y_pred, Y_test, y_mean, y_std)
 
 
-def strategy_algebraic(model, X_new, Y_new, n_train, device, batch_size=32):
-    """Method A: algebraic transfer via prolongation matrix (exact from scratch file)."""
+def strategy_algebraic(model, X_new, Y_new, n_train, device, batch_size=32, y_mean=None, y_std=None):
+    """Method A: algebraic transfer via prolongation matrix."""
     def transfer(field, n_src, n_tgt):
-        nodes_s, tris_s, ns = _grid_to_mesh(n_src)
-        nodes_t, _, _ = _grid_to_mesh(n_tgt)
-        P = _create_transfer_matrix(nodes_s, tris_s, ns, nodes_t)
+        P = _cached_transfer_matrix(n_src, n_tgt)
         return (P @ field.flatten()).reshape(n_tgt, n_tgt).astype(np.float32)
-    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size)
+    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size, y_mean, y_std)
 
 
-def strategy_l2_sparse(model, X_new, Y_new, n_train, device, batch_size=32):
-    """Method B: target L² projection via sparse mass-matrix solve (exact from scratch file)."""
+def strategy_l2_sparse(model, X_new, Y_new, n_train, device, batch_size=32, y_mean=None, y_std=None):
+    """Method B: target L2 projection via sparse mass-matrix solve."""
     def transfer(field, n_src, n_tgt):
         nodes_s, tris_s, ns = _grid_to_mesh(n_src)
         nodes_t, tris_t, _ = _grid_to_mesh(n_tgt)
-        M_t = _assemble_mass(nodes_t, tris_t)
+        M_t = _cached_mass(n_tgt)
         b = _assemble_rhs(nodes_t, tris_t, nodes_s, tris_s, ns, field.flatten())
         return spla.spsolve(M_t, b).reshape(n_tgt, n_tgt).astype(np.float32)
-    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size)
+    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size, y_mean, y_std)
 
 
-def strategy_l2_dense(model, X_new, Y_new, n_train, device, batch_size=32):
-    """Method C: same L² projection, dense scipy solve (exact from scratch file)."""
+def strategy_l2_dense(model, X_new, Y_new, n_train, device, batch_size=32, y_mean=None, y_std=None):
+    """Method C: same L2 projection, dense scipy solve."""
     def transfer(field, n_src, n_tgt):
         nodes_s, tris_s, ns = _grid_to_mesh(n_src)
         nodes_t, tris_t, _ = _grid_to_mesh(n_tgt)
-        M_t = _assemble_mass(nodes_t, tris_t)
+        M_t = _cached_mass(n_tgt)
         b = _assemble_rhs(nodes_t, tris_t, nodes_s, tris_s, ns, field.flatten())
         return la.solve(M_t.toarray(), b, assume_a="sym").reshape(n_tgt, n_tgt).astype(np.float32)
-    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size)
+    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size, y_mean, y_std)
 
 
-def strategy_pseudoinverse(model, X_new, Y_new, n_train, device, batch_size=32, nx_samp=41):
-    """Method D: oversampled pseudoinverse fit (exact from scratch file)."""
+def strategy_pseudoinverse(model, X_new, Y_new, n_train, device, batch_size=32, y_mean=None, y_std=None,
+                           nx_samp=41):
+    """Method D: oversampled pseudoinverse fit."""
     def transfer(field, n_src, n_tgt):
         nodes_s, tris_s, ns = _grid_to_mesh(n_src)
-        nodes_t, tris_t, nt = _grid_to_mesh(n_tgt)
-        xx = np.linspace(0.0, 1.0, nx_samp)
-        pts = np.array([[x, y] for y in xx for x in xx])
+        pts, _ = _cached_sampling(n_src, n_tgt, nx_samp)
         y_samp = _eval_p1_batch(nodes_s, tris_s, ns, field.flatten(), pts)
-        n_dofs = len(nodes_t)
-        rows_S, cols_S, vals_S = [], [], []
-        for q, (x, y) in enumerate(pts):
-            x = _clamp(x); y = _clamp(y)
-            tid = _find_tri(nt, x, y); tri = tris_t[tid]; lm = _bary(nodes_t[tri], x, y)
-            for k in range(3):
-                rows_S.append(q); cols_S.append(tri[k]); vals_S.append(float(lm[k]))
-        S_t = sp.csr_matrix((vals_S, (rows_S, cols_S)), shape=(len(pts), n_dofs)).toarray()
-        return (la.pinv(S_t) @ y_samp).reshape(n_tgt, n_tgt).astype(np.float32)
-    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size)
+        return (_cached_sampling_pinv(n_src, n_tgt, nx_samp) @ y_samp).reshape(n_tgt, n_tgt).astype(np.float32)
+    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size, y_mean, y_std)
 
 
-def strategy_weighted_pseudoinverse(model, X_new, Y_new, n_train, device, batch_size=32, nx_samp=41):
-    """Method D+: weighted least-squares variant (exact from scratch file)."""
+def strategy_weighted_pseudoinverse(model, X_new, Y_new, n_train, device, batch_size=32, y_mean=None,
+                                    y_std=None, nx_samp=41):
+    """Method D+: weighted least-squares variant."""
     def transfer(field, n_src, n_tgt):
         nodes_s, tris_s, ns = _grid_to_mesh(n_src)
-        nodes_t, tris_t, nt = _grid_to_mesh(n_tgt)
-        xx = np.linspace(0.0, 1.0, nx_samp)
-        pts = np.array([[x, y] for y in xx for x in xx])
+        pts, S_t = _cached_sampling(n_src, n_tgt, nx_samp)
         y_samp = _eval_p1_batch(nodes_s, tris_s, ns, field.flatten(), pts)
-        n_dofs = len(nodes_t)
-        rows_S, cols_S, vals_S = [], [], []
-        for q, (x, y) in enumerate(pts):
-            x = _clamp(x); y = _clamp(y)
-            tid = _find_tri(nt, x, y); tri = tris_t[tid]; lm = _bary(nodes_t[tri], x, y)
-            for k in range(3):
-                rows_S.append(q); cols_S.append(tri[k]); vals_S.append(float(lm[k]))
-        S_t = sp.csr_matrix((vals_S, (rows_S, cols_S)), shape=(len(pts), n_dofs)).toarray()
         dx = 1.0 / (nx_samp - 1)
         w = np.full(len(pts), dx * dx); Wsqrt = np.sqrt(w)
         return la.lstsq(S_t * Wsqrt[:, None], y_samp * Wsqrt)[0].reshape(n_tgt, n_tgt).astype(np.float32)
-    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size)
+    return _apply_transfer(model, X_new, Y_new, n_train, transfer, device, batch_size, y_mean, y_std)
 
 
-def nodal_interpolation(model, X_new, Y_new, target_res, device='cuda'):
-    """Transfer method 1: Nodal interpolation (resize input/output)."""
-    model.eval()
-    
-    # Get training resolution from model
-    if hasattr(model, 'N') and hasattr(model, 'M'):
-        N_train, M_train = model.N, model.M
-    else:
-        # FNO: infer channel count from first forward pass
-        with torch.no_grad():
-            test_input = torch.randn(1, 2, target_res[0], target_res[1]).to(device)
-            try:
-                _ = model(test_input)
-                # If it works, FNO can handle different resolutions
-                return evaluate_model(model, 
-                    DataLoader(TensorDataset(
-                        torch.from_numpy(X_new).float(),
-                        torch.from_numpy(Y_new).float()
-                    ), batch_size=32, shuffle=False), device)
-            except:
-                N_train, M_train = 100, 100  # Default assumption
-    
-    # Resize input to training resolution
-    X_resized = F.interpolate(
-        torch.from_numpy(X_new).float(),
-        size=(N_train, M_train),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()
-    
-    # Forward pass
-    X_t = torch.from_numpy(X_resized).float().to(device)
-    with torch.no_grad():
-        Y_pred_resized = model(X_t).cpu().numpy()
-    
-    # Resize output to target resolution
-    Y_pred = F.interpolate(
-        torch.from_numpy(Y_pred_resized),
-        size=target_res,
-        mode='bilinear',
-        align_corners=False
-    ).numpy()
-    
-    return compute_relative_errors(Y_pred, Y_new)
+FEM_STRATEGY_FNS = {
+    'algebraic': strategy_algebraic,
+    'l2_sparse': strategy_l2_sparse,
+    'l2_dense': strategy_l2_dense,
+    'pseudoinverse': strategy_pseudoinverse,
+    'weighted_pseudoinverse': strategy_weighted_pseudoinverse,
+}
+
+
+# ============================================================
+# Decoder-mode interpolation with dual encoder (paper strategy)
+# ============================================================
+
+_BASIS_LEAVES = ("enc_components_t", "enc_mean", "dec_components", "dec_mean")
+
+
+def _is_basis_key(key: str) -> bool:
+    """State-dict entries that hold fixed bases/means (replaced on the target grid)."""
+    return key.startswith("shared_fixed_basis.") or key.rsplit(".", 1)[-1] in _BASIS_LEAVES
+
+
+def _resolved_factorized(model: AMOR) -> bool:
+    """Factorized-weight flag as resolved by the blocks ('auto' resolved at construction)."""
+    blk = model.block0 if model.block0 is not None else model.blocks[0]
+    return bool(blk.use_factorized_weights)
 
 
 def _amor_decoder_rows_and_means(model: AMOR):
-    """Physical decoder rows Φ (k,D) and means — not dual encoder E."""
+    """Physical decoder rows Phi (k,D) and means, not dual encoder E."""
     k_in = int(getattr(model, "k_in", model.block0.k_in))
     k_out = int(getattr(model, "k_out", model.block1.k_out))
     if getattr(model, "shared_fixed_basis", None) is not None:
@@ -457,7 +417,7 @@ def _amor_decoder_rows_and_means(model: AMOR):
         phi_out = h.out_comp.detach().cpu().numpy()[:k_out]
         mean_out = h.out_mean.detach().cpu().numpy()
     else:
-        # block0 decodes with input Φ; transition (block1) decodes with output Φ
+        # block0 decodes with input Phi; transition (block1) decodes with output Phi
         phi_in = model.block0.dec_components.detach().cpu().numpy()[:k_in]
         mean_in = model.block0.dec_mean.detach().cpu().numpy()
         phi_out = model.block1.dec_components.detach().cpu().numpy()[:k_out]
@@ -477,28 +437,34 @@ def _model_grid_hw(model):
 
 def l2_projection(model, X_new, Y_new, X_train_orig, Y_train_orig,
                   target_res, device='cuda', batch_size=32, dual_encoder: bool = True,
-                  return_model: bool = False):
-    """Transfer method 2: interpolate decoder modes B; dual encoder E=pinv(B).
+                  return_model: bool = False, y_mean=None, y_std=None):
+    """Interpolate decoder modes B to ``target_res``; dual encoder E = pinv(B).
 
     On equal-weight grids no mass renormalization is required. ``dual_encoder``
-    (default True) sets ``encoder_components_ = pinv(B)`` so encode uses E, not Bᵀ.
+    (default True) sets ``encoder_components_ = pinv(B)`` so encode uses E, not B^T.
+    ``X_train_orig``/``Y_train_orig`` are unused (kept for the call signature).
+    With ``return_model`` the transferred model is returned; otherwise the
+    per-sample relative L1/L2 (percent) on (X_new, Y_new), denormalized with
+    ``y_mean``/``y_std`` when given.
     """
-    if not (hasattr(model, 'block0') or hasattr(model, 'enc_components_t')):
-        raise ValueError("L2 projection only works for AMOR/PCANet models")
-    
+    if not isinstance(model, (AMOR, PCANet)):
+        raise ValueError(f"L2 projection only works for AMOR/PCANet models, got {type(model)}")
+    if isinstance(model, AMOR) and (model.trainable_basis or model.add_constant_mode or model.mass
+                                    or model.use_film_conditioning):
+        raise ValueError("L2 projection supports fixed Euclidean PCA bases without constant mode or FiLM")
+
     model.eval()
     N_train, M_train = _model_grid_hw(model)
     N_new, M_new = target_res
-    
-    # Extract physical decoder Φ (never dual E from enc_components_t)
+
+    # Physical decoder Phi (never dual E from enc_components_t)
     if isinstance(model, AMOR):
         enc_components_old, enc_mean_old, dec_components_old, dec_mean_old = _amor_decoder_rows_and_means(model)
         C_in = model.C_in
         C_out = model.C_out
-        k_in = int(getattr(model, "k_in", model.block0.k_in))
-        k_out = int(getattr(model, "k_out", model.block1.k_out))
-    elif isinstance(model, PCANet):
-        # PCANet: get directly
+        k_in = int(model.k_in)
+        k_out = int(model.k_out)
+    else:
         enc_components_old = model.enc_components_t.cpu().numpy().T  # (k_in, D_in)
         enc_mean_old = model.enc_mean.cpu().numpy()  # (D_in,)
         dec_components_old = model.dec_components.cpu().numpy()  # (k_out, D_out)
@@ -507,45 +473,25 @@ def l2_projection(model, X_new, Y_new, X_train_orig, Y_train_orig,
         C_out = model.C_out
         k_in = model.k_in
         k_out = model.k_out
-    else:
-        raise ValueError(f"Unknown model type: {type(model)}")
-    
+
     # Reshape components to spatial dimensions
     enc_components_spatial = enc_components_old.reshape(k_in, C_in, N_train, M_train)
     dec_components_spatial = dec_components_old.reshape(k_out, C_out, N_train, M_train)
     enc_mean_spatial = enc_mean_old.reshape(C_in, N_train, M_train)
     dec_mean_spatial = dec_mean_old.reshape(C_out, N_train, M_train)
-    
-    # Interpolate components to new resolution
-    enc_components_new_spatial = F.interpolate(
-        torch.from_numpy(enc_components_spatial).float(),
-        size=(N_new, M_new),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()
-    dec_components_new_spatial = F.interpolate(
-        torch.from_numpy(dec_components_spatial).float(),
-        size=(N_new, M_new),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()
-    enc_mean_new_spatial = F.interpolate(
-        torch.from_numpy(enc_mean_spatial[None]).float(),
-        size=(N_new, M_new),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()[0]
-    dec_mean_new_spatial = F.interpolate(
-        torch.from_numpy(dec_mean_spatial[None]).float(),
-        size=(N_new, M_new),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()[0]
-    
-    # Flatten back
+
+    def _resize(a):
+        return F.interpolate(torch.from_numpy(a).float(), size=(N_new, M_new),
+                             mode='bilinear', align_corners=False).numpy()
+
+    enc_components_new_spatial = _resize(enc_components_spatial)
+    dec_components_new_spatial = _resize(dec_components_spatial)
+    enc_mean_new_spatial = _resize(enc_mean_spatial[None])[0]
+    dec_mean_new_spatial = _resize(dec_mean_spatial[None])[0]
+
     D_in_new = C_in * N_new * M_new
     D_out_new = C_out * N_new * M_new
-    
+
     enc_components_new = enc_components_new_spatial.reshape(k_in, D_in_new)
     dec_components_new = dec_components_new_spatial.reshape(k_out, D_out_new)
     enc_mean_new = enc_mean_new_spatial.reshape(D_in_new)
@@ -555,29 +501,25 @@ def l2_projection(model, X_new, Y_new, X_train_orig, Y_train_orig,
     if dual_encoder:
         E_in = np.linalg.pinv(enc_components_new).T.astype(np.float32)  # (k, D) rows
         E_out = np.linalg.pinv(dec_components_new).T.astype(np.float32)
-        # pinv(B) is (D,k); rows = pinv(B).T → (k,D). Check E B^T ≈ I.
+        # pinv(B) is (D,k); rows = pinv(B).T -> (k,D). Check E B^T ~ I.
         err_in = float(np.linalg.norm(E_in @ enc_components_new.T - np.eye(k_in)))
         err_out = float(np.linalg.norm(E_out @ dec_components_new.T - np.eye(k_out)))
         print(f"grid dual: ||E_in B_in^T - I||_F={err_in:.3e}  ||E_out B_out^T - I||_F={err_out:.3e}", flush=True)
     else:
         E_in = E_out = None
-    
-    # Create new PCAReducer with interpolated components
-    from sklearn.decomposition import PCA
-    
+
     rb_new = PCAReducerMultiChannel()
     rb_new.shape_ = (N_new, M_new)
     rb_new.n_channels = C_in
     rb_new.out_channels = C_out
-    
-    # Create fake PCA objects with interpolated components.
+
     # AMOR block0 has k_out=k_in and validates k_out <= pca_out.n_components_, so pca_out needs >= max(k_in, k_out).
     n_out_components = max(k_in, k_out)
     pca_in_new = PCA()
     pca_in_new.n_components_ = k_in
     pca_in_new.components_ = enc_components_new.astype(np.float32)
     pca_in_new.mean_ = enc_mean_new.astype(np.float32)
-    pca_in_new.explained_variance_ratio_ = np.ones(k_in) / k_in  # Dummy values
+    pca_in_new.explained_variance_ratio_ = np.ones(k_in) / k_in  # placeholder values
     if E_in is not None:
         pca_in_new.encoder_components_ = E_in
 
@@ -594,12 +536,12 @@ def l2_projection(model, X_new, Y_new, X_train_orig, Y_train_orig,
         if E_out is not None:
             pca_out_new.encoder_components_ = E_out
     pca_out_new.mean_ = dec_mean_new.astype(np.float32)
-    pca_out_new.explained_variance_ratio_ = np.ones(n_out_components) / n_out_components  # Dummy values
+    pca_out_new.explained_variance_ratio_ = np.ones(n_out_components) / n_out_components  # placeholder values
 
     rb_new.pca_in = pca_in_new
     rb_new.pca_out = pca_out_new
-    
-    # Create new model with interpolated PCA
+
+    # Same architecture as the source model, bases from the target grid.
     if isinstance(model, AMOR):
         model_new = AMOR(
             width=model.width,
@@ -609,676 +551,373 @@ def l2_projection(model, X_new, Y_new, X_train_orig, Y_train_orig,
             layers=model.num_layers,
             dropout=0.0,
             init_scale=0.1,
-            use_skip_connections=True,
-            use_batch_norm=False,
-            share_bases=True,
-            use_coordinates=False,
+            use_skip_connections=model.use_skip_connections,
+            use_batch_norm=model.use_batch_norm,
+            use_coordinates=model.use_coordinates,
+            use_factorized_weights=_resolved_factorized(model),
+            uniform_basis_blocks=model.uniform_basis_blocks,
+            share_bases=model.share_bases,
         )
-    elif isinstance(model, PCANet):
+    else:
+        n_linear = sum(1 for m in model.mlp if isinstance(m, torch.nn.Linear))
         model_new = PCANet(
             rb=rb_new,
             k_in=k_in,
             k_out=k_out,
-            hidden=1024,
-            depth=5,
+            hidden=model.mlp[0].out_features,
+            depth=n_linear - 1,
             dropout=0.0,
             init_scale=0.1,
         )
-    else:
-        raise ValueError(f"Unknown model type: {type(model)}")
 
-    # Transfer learnable θ only (bases already set from interpolated Φ / dual E).
+    # Transfer every learnable/non-basis entry; bases come from interpolated Phi / dual E.
     old_sd = model.state_dict()
     new_sd = model_new.state_dict()
-    filtered = {
-        k: v
-        for k, v in old_sd.items()
-        if k in new_sd
-        and new_sd[k].shape == v.shape
-        and "components" not in k
-        and not k.endswith("_mean")
-        and "shared_fixed_basis" not in k
-    }
+    filtered = {k: v for k, v in old_sd.items() if k in new_sd and not _is_basis_key(k)}
+    missing = sorted(k for k in new_sd if not _is_basis_key(k) and k not in filtered)
+    unexpected = sorted(k for k in old_sd if not _is_basis_key(k) and k not in new_sd)
+    if missing or unexpected:
+        raise RuntimeError(f"transfer mismatch missing={missing[:8]} unexpected={unexpected[:8]}")
     model_new.load_state_dict(filtered, strict=False)
+    if isinstance(model_new, PCANet) and E_in is not None:
+        # PCANet encodes with enc_components_t (D, k); the dual encoder replaces B^T by E^T.
+        with torch.no_grad():
+            model_new.enc_components_t.copy_(torch.from_numpy(np.ascontiguousarray(E_in.T)))
     model_new = model_new.to(device)
     if return_model:
         return model_new
-
-    test_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(X_new).float(),
-            torch.from_numpy(Y_new).float()
-        ),
-        batch_size=batch_size,
-        shuffle=False
-    )
-    return evaluate_model(model_new, test_loader, device)
+    return evaluate_model(model_new, X_new, Y_new, device, y_mean, y_std, batch_size=batch_size)
 
 
-def pca_refitting(model, X_new, Y_new, X_train_orig, Y_train_orig,
-                  target_res, device='cuda', batch_size=32):
-    """Transfer method 3: PCA refitting (refit PCA on new resolution data)."""
-    if not (hasattr(model, 'block0') or hasattr(model, 'enc_components_t')):
-        raise ValueError("PCA refitting only works for AMOR/PCANet models")
+# ============================================================
+# Checkpoints
+# ============================================================
 
-    # Get model hyperparameters
-    width = getattr(model, 'width', 24)
-    layers = getattr(model, 'num_layers', getattr(model, 'layers', 4))
-    k_in_orig = model.block0.k_in if hasattr(model, 'block0') else model.k_in
-    k_out_orig = model.block1.k_out if hasattr(model, 'block1') else model.k_out
-    
-    # Interpolate original training data to new resolution
-    N_new, M_new = target_res
-    X_train_new = F.interpolate(
-        torch.from_numpy(X_train_orig).float(),
-        size=(N_new, M_new),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()
-    Y_train_new = F.interpolate(
-        torch.from_numpy(Y_train_orig).float(),
-        size=(N_new, M_new),
-        mode='bilinear',
-        align_corners=False
-    ).numpy()
-    
-    # Refit PCA on new resolution
-    rb_new = PCAReducerMultiChannel(
-        bc_weight=1.0,
-        boundary_threshold=0.1,
-        use_boundary_weighting=False,
-    ).fit(X_train_new, Y_train_new)
-    
-    epsilon = 1e-3
-    k_in_new, k_out_new = rb_new.k_from_cutoff(
-        j_in=1-1*epsilon, j_out=1-epsilon
-    )
-    
-    # Create new model with refitted PCA
-    if isinstance(model, AMOR):
-        model_new = AMOR(
-            width=width,
-            rb=rb_new,
-            k_in=k_in_new,
-            k_out=k_out_new,
-            layers=layers,
-            dropout=0.0,
-            init_scale=0.1,
-            use_skip_connections=True,
-            use_batch_norm=False,
-            use_coordinates=False,
-        )
-    elif isinstance(model, PCANet):
-        model_new = PCANet(
-            rb=rb_new,
-            k_in=k_in_new,
-            k_out=k_out_new,
-            hidden=1024,
-            depth=5,
-            dropout=0.0,
-            init_scale=0.1,
-        )
+def _read_state_dict(path: str):
+    """State dict from ``torch.save(model.state_dict())`` or a dict with ``model_state_dict``."""
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(blob, dict) and "model_state_dict" in blob:
+        return blob["model_state_dict"]
+    return blob
+
+
+def _placeholder_reducer(grid: int, c_in: int, c_out: int, k_in: int, k_out: int) -> PCAReducerMultiChannel:
+    """Zero-valued PCA reducer with the shapes of a fitted one; bases are loaded from the checkpoint."""
+    d_in = c_in * grid * grid
+    d_out = c_out * grid * grid
+    rb = PCAReducerMultiChannel()
+    rb.shape_ = (grid, grid)
+    rb.n_channels = c_in
+    rb.out_channels = c_out
+    for attr, k, d in (("pca_in", k_in, d_in), ("pca_out", k_out, d_out)):
+        pca = PCA()
+        pca.n_components_ = k
+        pca.components_ = np.zeros((k, d), dtype=np.float32)
+        pca.mean_ = np.zeros(d, dtype=np.float32)
+        pca.explained_variance_ratio_ = np.ones(k, dtype=np.float32) / k
+        setattr(rb, attr, pca)
+    return rb
+
+
+def _check_load(model, state, path):
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(f"checkpoint {path} mismatch missing={list(missing)[:8]} "
+                           f"unexpected={list(unexpected)[:8]}")
+
+
+def amor_config_from_state(state) -> dict:
+    """AMOR architecture implied by the state-dict keys and shapes."""
+    keys = set(state)
+    unsupported = [k for k in keys if "shared_enc_basis" in k or "shared_dec_basis" in k
+                   or k.startswith("film_mlp") or k.endswith("enc_mass_diag")]
+    if unsupported or ("block0.width_weights" not in keys and "block0.weight" not in keys):
+        raise ValueError("checkpoint is not a fixed-basis AMOR with block0/block1 "
+                         f"(unsupported keys: {sorted(unsupported)[:4]})")
+    # Full 4D tensor 'weight' vs factorized 'width_weights' + 'mode_weight'
+    # (ReducedBasisBlock._init_transformation_weights).
+    factorized = "block0.mode_weight" in keys
+    share_bases = "shared_fixed_basis.in_comp" in keys
+    if share_bases:
+        k_in, d_in = state["shared_fixed_basis.in_comp"].shape
+        k_out, d_out = state["shared_fixed_basis.out_comp"].shape
     else:
-        raise ValueError(f"Unknown model type: {type(model)}")
-    
-    # Transfer only compatible parameters.
-    model_new = model_new.to(device)
-    
-    test_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(X_new).float(),
-            torch.from_numpy(Y_new).float()
-        ),
-        batch_size=batch_size,
-        shuffle=False
+        d_in, k_in = state["block0.enc_components_t"].shape
+        k_out, d_out = state["block1.dec_components"].shape
+    c_out, c_in = state["global_skip_proj.weight"].shape[:2]
+    n_extra = len({k.split(".")[1] for k in keys if k.startswith("blocks.")})
+    return {
+        'width': int(state["lift.weight"].shape[0]),
+        'k_in': int(k_in),
+        'k_out': int(k_out),
+        'd_in': int(d_in),
+        'd_out': int(d_out),
+        'c_in': int(c_in),
+        'c_out': int(c_out),
+        'layers': 2 + n_extra,
+        'factorized': bool(factorized),
+        'share_bases': bool(share_bases),
+        'use_coordinates': "coord_embed.weight" in keys,
+        'use_batch_norm': "block0.bn.weight" in keys,
+    }
+
+
+def load_amor(path: str, grid: int, device):
+    state = _read_state_dict(path)
+    cfg = amor_config_from_state(state)
+    if cfg['d_in'] != cfg['c_in'] * grid * grid or cfg['d_out'] != cfg['c_out'] * grid * grid:
+        raise ValueError(f"checkpoint basis size {cfg['d_in']}/{cfg['d_out']} does not match a "
+                         f"{grid}x{grid} grid with C_in={cfg['c_in']}, C_out={cfg['c_out']}")
+    model = AMOR(
+        width=cfg['width'],
+        rb=_placeholder_reducer(grid, cfg['c_in'], cfg['c_out'], cfg['k_in'], cfg['k_out']),
+        k_in=cfg['k_in'],
+        k_out=cfg['k_out'],
+        layers=cfg['layers'],
+        dropout=0.0,
+        init_scale=0.1,
+        use_skip_connections=True,
+        use_batch_norm=cfg['use_batch_norm'],
+        use_coordinates=cfg['use_coordinates'],
+        use_factorized_weights=cfg['factorized'],
+        share_bases=cfg['share_bases'],
     )
-    return evaluate_model(model_new, test_loader, device)
+    _check_load(model, state, path)
+    print(f"AMOR {path}: blocks={model.n_nonlocal_blocks()} width={cfg['width']} k_in={cfg['k_in']} "
+          f"k_out={cfg['k_out']} factorized={cfg['factorized']} share_bases={cfg['share_bases']} "
+          f"params={model.count_parameters()}", flush=True)
+    return model.to(device).eval()
 
 
-def pca_on_finest(model, X_new, Y_new, target_res, finest_res, device='cuda', batch_size=32) -> Dict[str, float]:
-    """Transfer method 4: PCA on the finest mesh. PCA is defined at finest_res; for any target
-    resolution: interpolate input to finest, run model at finest, interpolate output to target."""
-    if not (hasattr(model, 'block0') or hasattr(model, 'enc_components_t')):
-        raise ValueError("PCA on finest only works for AMOR/PCANet models")
-    N_train, M_train = model.N, model.M
-    N_finest, M_finest = finest_res, finest_res
-    N_target, M_target = target_res
-
-    # Build model at finest by interpolating PCA components from training res to finest
-    if isinstance(model, AMOR):
-        enc_components_old = model.block0.enc_components_t.cpu().numpy().T
-        enc_mean_old = model.block0.enc_mean.cpu().numpy()
-        dec_components_old = model.block1.dec_components.cpu().numpy()
-        dec_mean_old = model.block1.dec_mean.cpu().numpy()
-        C_in, C_out = model.C_in, model.C_out
-        k_in, k_out = model.block0.k_in, model.block1.k_out
-    else:
-        enc_components_old = model.enc_components_t.cpu().numpy().T
-        enc_mean_old = model.enc_mean.cpu().numpy()
-        dec_components_old = model.dec_components.cpu().numpy()
-        dec_mean_old = model.dec_mean.cpu().numpy()
-        C_in, C_out = model.C_in, model.C_out
-        k_in, k_out = model.k_in, model.k_out
-
-    enc_spatial = enc_components_old.reshape(k_in, C_in, N_train, M_train)
-    dec_spatial = dec_components_old.reshape(k_out, C_out, N_train, M_train)
-    enc_mean_spatial = enc_mean_old.reshape(C_in, N_train, M_train)
-    dec_mean_spatial = dec_mean_old.reshape(C_out, N_train, M_train)
-
-    enc_finest = F.interpolate(
-        torch.from_numpy(enc_spatial).float(), size=(N_finest, M_finest),
-        mode='bilinear', align_corners=False
-    ).numpy().reshape(k_in, -1)
-    dec_finest = F.interpolate(
-        torch.from_numpy(dec_spatial).float(), size=(N_finest, M_finest),
-        mode='bilinear', align_corners=False
-    ).numpy().reshape(k_out, -1)
-    enc_mean_finest = F.interpolate(
-        torch.from_numpy(enc_mean_spatial[None]).float(), size=(N_finest, M_finest),
-        mode='bilinear', align_corners=False
-    ).numpy().reshape(-1)
-    dec_mean_finest = F.interpolate(
-        torch.from_numpy(dec_mean_spatial[None]).float(), size=(N_finest, M_finest),
-        mode='bilinear', align_corners=False
-    ).numpy().reshape(-1)
-
-    from sklearn.decomposition import PCA
-    rb_finest = PCAReducerMultiChannel()
-    rb_finest.shape_ = (N_finest, M_finest)
-    rb_finest.n_channels = C_in
-    rb_finest.out_channels = C_out
-    n_out_components = max(k_in, k_out)
-    pca_in = PCA()
-    pca_in.n_components_ = k_in
-    pca_in.components_ = enc_finest
-    pca_in.mean_ = enc_mean_finest
-    pca_in.explained_variance_ratio_ = np.ones(k_in) / k_in
-    pca_out = PCA()
-    pca_out.n_components_ = n_out_components
-    pca_out.components_ = dec_finest if n_out_components == k_out else np.concatenate([dec_finest, np.zeros((n_out_components - k_out, dec_finest.shape[1]), dtype=np.float32)], axis=0)
-    pca_out.mean_ = dec_mean_finest
-    pca_out.explained_variance_ratio_ = np.ones(n_out_components) / n_out_components
-    rb_finest.pca_in = pca_in
-    rb_finest.pca_out = pca_out
-
-    if isinstance(model, AMOR):
-        model_finest = AMOR(width=model.width, rb=rb_finest, k_in=k_in, k_out=k_out, layers=model.num_layers,
-                             dropout=0.0, init_scale=0.1, use_skip_connections=True, use_batch_norm=False, use_coordinates=False)
-    else:
-        model_finest = PCANet(rb=rb_finest, k_in=k_in, k_out=k_out, hidden=1024, depth=5, dropout=0.0, init_scale=0.1)
-    model_finest.load_state_dict(model.state_dict(), strict=False)
-    model_finest = model_finest.to(device)
-
-    # Interpolate input to finest, run model, interpolate output to target
-    X_finest = F.interpolate(
-        torch.from_numpy(X_new).float(), size=(N_finest, M_finest),
-        mode='bilinear', align_corners=False
-    ).numpy()
-    test_loader_finest = DataLoader(
-        TensorDataset(torch.from_numpy(X_finest).float(), torch.from_numpy(Y_new).float()),
-        batch_size=batch_size, shuffle=False
+def load_pcanet(path: str, grid: int, device):
+    state = _read_state_dict(path)
+    d_in, k_in = state["enc_components_t"].shape
+    k_out, d_out = state["dec_components"].shape
+    linear_w = sorted((k for k in state if k.startswith("mlp.") and k.endswith(".weight")),
+                      key=lambda k: int(k.split(".")[1]))
+    hidden = int(state[linear_w[0]].shape[0])
+    c_in, c_out = int(d_in) // (grid * grid), int(d_out) // (grid * grid)
+    model = PCANet(
+        rb=_placeholder_reducer(grid, c_in, c_out, int(k_in), int(k_out)),
+        k_in=int(k_in),
+        k_out=int(k_out),
+        hidden=hidden,
+        depth=len(linear_w) - 1,
+        dropout=0.0,
+        init_scale=0.1,
     )
-    model_finest.eval()
-    all_pred_finest = []
-    with torch.no_grad():
-        for x, _ in test_loader_finest:
-            x = x.to(device)
-            all_pred_finest.append(model_finest(x).cpu().numpy())
-    Y_pred_finest = np.concatenate(all_pred_finest, axis=0)
-    Y_pred_target = F.interpolate(
-        torch.from_numpy(Y_pred_finest), size=(N_target, M_target),
-        mode='bilinear', align_corners=False
-    ).numpy()
-    return compute_relative_errors(Y_pred_target, Y_new)
+    _check_load(model, state, path)
+    print(f"PCANet {path}: k_in={k_in} k_out={k_out} hidden={hidden} depth={len(linear_w) - 1}", flush=True)
+    return model.to(device).eval()
 
 
-def _mass_matrix_uniform(n: int, m: int) -> np.ndarray:
-    """Diagonal mass matrix (volume per node) for uniform grid: 1/(n*m) per dof."""
-    return np.ones(n * m, dtype=np.float32) / (n * m)
-
-
-def _fit_pca_mass_matrix(X: np.ndarray, M: np.ndarray, n_components: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fit PCA with M-inner product: solve C v = λ M v for M-orthonormal components.
-
-    X: (n_samples, n_features). M may be a 1-d nodal weight vector (uniform-grid
-    mass, stored as diag) or a full dense SPD matrix — not restricted to diagonal
-    operators beyond that convenience form.
-    Returns: components (n_components, n_features), mean, evr.
-    """
-    X_centered = X - X.mean(axis=0)
-    n_samples = X.shape[0]
-    C = (X_centered.T @ X_centered) / max(n_samples - 1, 1)
-    B = np.diag(M) if M.ndim == 1 else M
-    # Generalized eigenvalue problem C v = lambda M v; eigh expects (A, B) with A v = lambda B v
-    evals, evecs = eigh(C, B)
-    # Sort descending by eigenvalue, take top n_components (clip to available)
-    n_avail = min(n_components, len(evals))
-    idx = np.argsort(evals)[::-1][:n_avail]
-    evecs = evecs[:, idx]
-    evals = np.maximum(evals[idx], 0.0)
-    if n_avail < n_components:
-        # Pad with zeros if fewer eigenvalues than requested
-        pad = np.zeros((evecs.shape[0], n_components - n_avail), dtype=evecs.dtype)
-        evecs = np.hstack([evecs, pad])
-        evals = np.concatenate([evals, np.zeros(n_components - n_avail)])
-    components = evecs.T
-    mean = X.mean(axis=0).astype(np.float32)
-    evr = np.maximum(evals, 0) / (np.maximum(np.sum(np.maximum(evals, 0)), 1e-12))
-    return components.astype(np.float32), mean, evr.astype(np.float32)
-
-
-def mass_matrix_transfer(model, X_new, Y_new, X_train_orig, Y_train_orig,
-                         target_res, device='cuda', batch_size=32) -> Dict[str, float]:
-    """Transfer method 5: PCA with mass matrix. Discretized L2 product is u^T M v.
-    Fit PCA (M-orthonormal) on each grid; transfer by interpolating modes and re-orthonormalizing with target M."""
-    if not (hasattr(model, 'block0') or hasattr(model, 'enc_components_t')):
-        raise ValueError("Mass matrix transfer only works for AMOR/PCANet models")
-    N_train, M_train = model.N, model.M
-    N_new, M_new = target_res
-    C_in = model.C_in if hasattr(model, 'C_in') else (model.block0.enc_components_t.shape[0] if hasattr(model, 'block0') else 2)
-    C_out = model.C_out if hasattr(model, 'C_out') else 1
-    k_in = model.block0.k_in if hasattr(model, 'block0') else model.k_in
-    k_out = model.block1.k_out if hasattr(model, 'block1') else model.k_out
-
-    # Interpolate training data to target resolution and build mass matrix there
-    X_train_new = F.interpolate(
-        torch.from_numpy(X_train_orig).float(), size=(N_new, M_new),
-        mode='bilinear', align_corners=False
-    ).numpy()
-    Y_train_new = F.interpolate(
-        torch.from_numpy(Y_train_orig).float(), size=(N_new, M_new),
-        mode='bilinear', align_corners=False
-    ).numpy()
-    M_in = _mass_matrix_uniform(N_new, M_new)
-    M_out = _mass_matrix_uniform(N_new, M_new)
-    # One mass per channel for multi-channel: repeat for each channel
-    D_in = C_in * N_new * M_new
-    D_out = C_out * N_new * M_new
-    M_in_full = np.repeat(M_in, C_in)  # (C_in*N*M,) - same weight per dof
-    M_out_full = np.repeat(M_out, C_out)
-    X_flat = X_train_new.reshape(X_train_new.shape[0], -1)
-    Y_flat = Y_train_new.reshape(Y_train_new.shape[0], -1)
-    enc_components_new, enc_mean_new, _ = _fit_pca_mass_matrix(X_flat, M_in_full, k_in)
-    dec_components_new, dec_mean_new, _ = _fit_pca_mass_matrix(Y_flat, M_out_full, k_out)
-
-    from sklearn.decomposition import PCA
-    rb_new = PCAReducerMultiChannel()
-    rb_new.shape_ = (N_new, M_new)
-    rb_new.n_channels = C_in
-    rb_new.out_channels = C_out
-    n_out_components = max(k_in, k_out)
-    pca_in_new = PCA()
-    pca_in_new.n_components_ = k_in
-    pca_in_new.components_ = enc_components_new
-    pca_in_new.mean_ = enc_mean_new
-    pca_in_new.explained_variance_ratio_ = np.ones(k_in) / k_in
-    pca_out_new = PCA()
-    pca_out_new.n_components_ = n_out_components
-    pca_out_new.components_ = dec_components_new if n_out_components == k_out else np.concatenate([dec_components_new, np.zeros((n_out_components - k_out, D_out), dtype=np.float32)], axis=0)
-    pca_out_new.mean_ = dec_mean_new
-    pca_out_new.explained_variance_ratio_ = np.ones(n_out_components) / n_out_components
-    rb_new.pca_in = pca_in_new
-    rb_new.pca_out = pca_out_new
-
-    if isinstance(model, AMOR):
-        model_new = AMOR(width=model.width, rb=rb_new, k_in=k_in, k_out=k_out, layers=model.num_layers,
-                          dropout=0.0, init_scale=0.1, use_skip_connections=True, use_batch_norm=False, use_coordinates=False)
-    else:
-        model_new = PCANet(rb=rb_new, k_in=k_in, k_out=k_out, hidden=1024, depth=5, dropout=0.0, init_scale=0.1)
-    model_new.load_state_dict(model.state_dict(), strict=False)
-    model_new = model_new.to(device)
-    test_loader = DataLoader(
-        TensorDataset(torch.from_numpy(X_new).float(), torch.from_numpy(Y_new).float()),
-        batch_size=batch_size, shuffle=False
+def make_fno():
+    return FNO2d(
+        in_channels=2,
+        out_channels=1,
+        width=HYPERPARAMETERS['width'],
+        modes=HYPERPARAMETERS['fno_modes'],
+        n_layers=HYPERPARAMETERS['layers'],
     )
-    return evaluate_model(model_new, test_loader, device)
+
+
+def load_fno(path: str, grid: int, device):
+    state = _read_state_dict(path)
+    model = make_fno()
+    _check_load(model, state, path)
+    print(f"FNO {path}: params={model.count_parameters()}", flush=True)
+    return model.to(device).eval()
+
+
+LOADERS = {'AMOR': load_amor, 'FNO': load_fno, 'PCANet': load_pcanet}
+
+
+def train_and_save(model_name: str, X_train_n, Y_train_n, X_val_n, Y_val_n, seed: int, out_path: str,
+                   device, rb_cache: dict):
+    """Train with AMOR.training.loop2d.train_model (trainer hyperparameters) and save the state dict."""
+    if model_name in ('AMOR', 'PCANet') and 'rb' not in rb_cache:
+        print("Fitting PCA on the training split...", flush=True)
+        rb_cache['rb'] = PCAReducerMultiChannel(
+            bc_weight=1.0, boundary_threshold=0.1, use_boundary_weighting=False,
+            random_state=DATA_SEED,
+        ).fit(X_train_n, Y_train_n)
+    bs = HYPERPARAMETERS['batch_size']
+    train_loader = DataLoader(
+        TensorDataset(torch.from_numpy(X_train_n).float(), torch.from_numpy(Y_train_n).float()),
+        batch_size=bs, shuffle=True, generator=shuffle_generator(),
+    )
+    val_loader = DataLoader(
+        TensorDataset(torch.from_numpy(X_val_n).float(), torch.from_numpy(Y_val_n).float()),
+        batch_size=bs, shuffle=False,
+    )
+    apply_weight_seed(seed)
+    if model_name == 'FNO':
+        model = make_fno()
+    else:
+        rb = rb_cache['rb']
+        k_in = min(HYPERPARAMETERS['k'], rb.pca_in.n_components_)
+        k_out = min(HYPERPARAMETERS['k'], rb.pca_out.n_components_)
+        if model_name == 'AMOR':
+            model = AMOR(
+                width=HYPERPARAMETERS['width'], rb=rb, k_in=k_in, k_out=k_out,
+                layers=HYPERPARAMETERS['layers'], dropout=0.0, init_scale=0.1,
+                use_skip_connections=True, use_batch_norm=False, use_coordinates=False,
+                add_constant_mode=False, use_factorized_weights="auto",
+            )
+        else:
+            model = PCANet(rb=rb, k_in=k_in, k_out=k_out, hidden=HYPERPARAMETERS['pcanet_hidden'],
+                           depth=HYPERPARAMETERS['pcanet_depth'], dropout=0.0, init_scale=0.1)
+    print(f"Training {model_name} (seed {seed})...", flush=True)
+    best_val_loss, best_epoch, _ = train_model(model, train_loader, val_loader, device, HYPERPARAMETERS)
+    print(f"  best val loss {best_val_loss:.4e} at epoch {best_epoch + 1}", flush=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    torch.save(model.state_dict(), out_path)
+    print(f"  saved {out_path}", flush=True)
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# ============================================================
+# Driver
+# ============================================================
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Zero-shot mesh transfer on nonlinear diffusion.")
+    p.add_argument('--strategies', nargs='+', choices=STRATEGIES, default=['dual_pinv'],
+                   help="dual_pinv: interpolated decoder modes + dual encoder E=pinv(B) (paper). "
+                        "Others: native-grid prediction followed by a P1 FEM transfer.")
+    p.add_argument('--models', nargs='+', choices=MODELS, default=['AMOR'])
+    p.add_argument('--data_path', default=DEFAULT_DATA_PATH,
+                   help="Native-grid npz; the first --num_samples samples are split sequentially.")
+    p.add_argument('--res_data_template', default=DEFAULT_RES_TEMPLATE,
+                   help="Target-grid npz path with a {res} placeholder; all samples are test samples.")
+    p.add_argument('--resolutions', nargs='+', type=int, default=[50, 75, 150, 200])
+    p.add_argument('--num_samples', type=int, default=10000)
+    p.add_argument('--seed', type=int, default=42,
+                   help="Run seed: selects default checkpoint names, tags outputs, seeds training.")
+    p.add_argument('--amor_checkpoint', default=None,
+                   help=f"Default: {DEFAULT_CHECKPOINT_DIR}/{CHECKPOINT_NAME.format(model='AMOR', seed='{seed}')}")
+    p.add_argument('--fno_checkpoint', default=None, help="Default: as --amor_checkpoint with model FNO.")
+    p.add_argument('--pcanet_checkpoint', default=None, help="Default: as --amor_checkpoint with model PCANet.")
+    p.add_argument('--train_if_missing', action='store_true',
+                   help="Train a model whose checkpoint is missing; saved under --results_dir.")
+    p.add_argument('--results_dir', default=DEFAULT_RESULTS_DIR)
+    p.add_argument('--batch_size', type=int, default=16, help="Evaluation batch size.")
+    return p.parse_args()
+
+
+def _write_record(results_dir, record):
+    name = (f"mesh_{record['model']}_{record['strategy']}_res{record['resolution']}"
+            f"_s{record['seed']}.json")
+    path = os.path.join(results_dir, name)
+    with open(path, 'w') as f:
+        json.dump(record, f, indent=2)
+        f.write("\n")
+    print(f"  wrote {path}", flush=True)
 
 
 def main():
-    # Setup paths
-    data_dir = expand('${AMOR_SCRATCH_DATA}')  # rename path on a different cluster
-    base_data_path = os.path.join(data_dir, 'nonlinear_fvar_5_flen_0.2_mvar_1_mlen_0.3.npz')
-    
-    output_dir = Path(__file__).parent
-    results_dir = output_dir / 'results'
-    results_dir.mkdir(exist_ok=True)
-    
+    args = parse_args()
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    # Load base dataset
-    print("Loading base dataset...")
-    X_base, Y_base = load_dataset(base_data_path)
-    print(f"Base dataset shape: X={X_base.shape}, Y={Y_base.shape}")
-    
-    # Split data
-    n_total = len(X_base)
-    n_train = int(0.8 * n_total)
-    n_val = int(0.1 * n_total)
-    
-    X_train = X_base[:n_train]
-    Y_train = Y_base[:n_train]
-    X_val = X_base[n_train:n_train+n_val]
-    Y_val = Y_base[n_train:n_train+n_val]
-    X_test = X_base[n_train+n_val:]
-    Y_test = Y_base[n_train+n_val:]
-    
-    # Normalize
-    X_train_norm, Y_train_norm, X_val_norm, Y_val_norm, \
-    x_mean, x_std, y_mean, y_std = normalize_data(
-        X_train, Y_train, X_val, Y_val
-    )
-    X_test_norm = (X_test - x_mean) / (x_std + 1e-8)
-    Y_test_norm = (Y_test - y_mean) / (y_std + 1e-8)
-    
-    # Create data loaders
-    batch_size = 16  # Reduced to avoid OOM
-    train_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(X_train_norm).float(),
-            torch.from_numpy(Y_train_norm).float()
-        ),
-        batch_size=batch_size,
-        shuffle=True
-    )
-    val_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(X_val_norm).float(),
-            torch.from_numpy(Y_val_norm).float()
-        ),
-        batch_size=batch_size,
-        shuffle=False
-    )
-    
-    # Train or load models
-    print("\n" + "="*70)
-    print("TRAINING/LOADING MODELS")
-    print("="*70)
-    
-    # Check for existing checkpoints (look in results dir and also check for user-provided checkpoints)
-    fno_checkpoint = results_dir / 'fno_checkpoint.pt'
-    amor_checkpoint = results_dir / 'amor_checkpoint.pt'
-    pcanet_checkpoint = results_dir / 'pcanet_checkpoint.pt'
-    
-    checkpoint_base_dir = Path(data_dir) / 'checkpoints'
-    if checkpoint_base_dir.exists():
-        for name in ['fno_nonlinear_nonlinear_diffusion_dataset_best.pt', 'fno_nonlinear_best.pt']:
-            p = checkpoint_base_dir / name
-            if p.exists() and not fno_checkpoint.exists():
-                fno_checkpoint = p
-                print(f"Using existing FNO checkpoint: {fno_checkpoint}")
-                break
-        for name in ['pcanet_nonlinear_nonlinear_diffusion_dataset_best.pt', 'pcanet_nonlinear_best.pt']:
-            p = checkpoint_base_dir / name
-            if p.exists() and not pcanet_checkpoint.exists():
-                pcanet_checkpoint = p
-                print(f"Using existing PCANet checkpoint: {pcanet_checkpoint}")
-                break
-    # AMOR: only results_dir checkpoint (AMOR.py architecture); do not load LiftV3 or external AMOR.
+    print(f"Using device: {device}", flush=True)
+    results_dir = expand(args.results_dir)
+    os.makedirs(results_dir, exist_ok=True)
+    data_path = expand(args.data_path)
 
-    # Delete previous results that may have used another model
-    for f in ['mesh_generalization_results.json', 'mesh_generalization_plots.png', 'mesh_generalization_overview.png', 'results.md']:
-        (results_dir / f).unlink(missing_ok=True)
+    X, Y = load_dataset(data_path, args.num_samples)
+    train_idx, val_idx, test_idx = sequential_split(len(X))
+    x_mean, x_std, y_mean, y_std = channel_stats(X[train_idx], Y[train_idx])
+    X_n = (X - x_mean) / x_std
+    Y_n = (Y - y_mean) / y_std
+    del X, Y
+    X_test_n, Y_test_n = X_n[test_idx], Y_n[test_idx]
+    train_res = int(X_n.shape[-1])
+    print(f"{data_path}: train={len(train_idx)} val={len(val_idx)} test={len(test_idx)} "
+          f"grid={train_res}x{train_res}", flush=True)
 
-    # Train FNO
-    print("\nTraining FNO...")
-    fno_model = FNO2d(
-        in_channels=2,
-        out_channels=1,
-        width=24,
-        modes=(12, 12),
-        n_layers=4
-    )
-    if fno_checkpoint.exists():
-        print(f"Loading FNO checkpoint from {fno_checkpoint}")
-        try:
-            checkpoint = torch.load(fno_checkpoint, map_location='cpu')
-            if 'model_state_dict' in checkpoint:
-                fno_model.load_state_dict(checkpoint['model_state_dict'])
-            else:
-                fno_model.load_state_dict(checkpoint)
-            fno_model = fno_model.to(device)
-            print("FNO model loaded successfully")
-        except Exception as e:
-            if "out of memory" in str(e).lower() or "CUDA" in str(e):
-                print(f"CUDA OOM loading FNO: {e}. Skipping FNO evaluation.")
-                fno_model = None
-            else:
-                raise
-    else:
-        print("No FNO checkpoint found, training...")
-        try:
-            torch.cuda.empty_cache()
-            train_model(fno_model, train_loader, val_loader, 
-                       checkpoint_path=str(fno_checkpoint), device=device)
-        except Exception as e:
-            error_str = str(e).lower()
-            error_type = type(e).__name__
-            print(f"Exception during FNO training: {error_type}: {e}")
-            if "out of memory" in error_str or "cuda" in error_str or "OutOfMemoryError" in error_type:
-                print("Skipping FNO training - GPU memory unavailable. Will skip FNO evaluation.")
-                fno_model = None
-            else:
-                print("Skipping FNO training - will test with untrained model or skip FNO evaluation")
-                fno_model = None
-    
-    # Train AMOR
-    print("\nTraining AMOR...")
-    rb = PCAReducerMultiChannel(
-        bc_weight=1.0,
-        boundary_threshold=0.1,
-        use_boundary_weighting=False,
-    ).fit(X_train_norm, Y_train_norm)
-    
-    epsilon = 1e-3
-    k_in, k_out = rb.k_from_cutoff(j_in=1-1*epsilon, j_out=1-epsilon)
-    print(f"PCA components: k_in={k_in}, k_out={k_out}")
+    ckpt_args = {'AMOR': args.amor_checkpoint, 'FNO': args.fno_checkpoint, 'PCANet': args.pcanet_checkpoint}
+    rb_cache = {}
+    models = {}
+    for name in args.models:
+        path = ckpt_args[name] or os.path.join(DEFAULT_CHECKPOINT_DIR,
+                                               CHECKPOINT_NAME.format(model=name, seed=args.seed))
+        path = expand(path)
+        if not os.path.isfile(path):
+            if not args.train_if_missing:
+                raise FileNotFoundError(f"{name} checkpoint not found: {path} (use --train_if_missing)")
+            path = os.path.join(results_dir, CHECKPOINT_NAME.format(model=name, seed=args.seed))
+            if not os.path.isfile(path):
+                train_and_save(name, X_n[train_idx], Y_n[train_idx], X_n[val_idx], Y_n[val_idx],
+                               args.seed, path, device, rb_cache)
+        models[name] = (LOADERS[name](path, train_res, device), path)
+    del X_n, Y_n, rb_cache
 
-    amor_model = None
-    if amor_checkpoint.exists():
-        checkpoint = torch.load(amor_checkpoint, map_location='cpu')
-        state = checkpoint.get('model_state_dict', checkpoint)
-        if 'lift.weight' in state:
-            ckpt_k_in = state['block0.weight'].shape[2]
-            ckpt_k_out = state['block1.weight'].shape[3]
-            print(f"Loading AMOR checkpoint from {amor_checkpoint} (k_in={ckpt_k_in}, k_out={ckpt_k_out})")
-            amor_model = AMOR(
-                width=24,
-                rb=rb,
-                k_in=ckpt_k_in,
-                k_out=ckpt_k_out,
-                layers=4,
-                dropout=0.0,
-                init_scale=0.1,
-                use_skip_connections=True,
-                use_batch_norm=False,
-                use_coordinates=False,
-            )
-            amor_model.load_state_dict(state, strict=True)
-            try:
-                amor_model = amor_model.to(device)
-                amor_device = device
-                print("AMOR model loaded successfully")
-            except Exception as e:
-                if "out of memory" in str(e).lower() or "CUDA" in str(e):
-                    print(f"CUDA OOM moving AMOR to device: {e}. Using CPU for AMOR.")
-                    amor_model = amor_model.to('cpu')
-                    amor_device = torch.device('cpu')
-                else:
-                    raise
-        else:
-            print("AMOR checkpoint is not from AMOR.py (missing lift.weight), training from scratch.")
-            amor_model = None
-    if not amor_checkpoint.exists() or amor_model is None:
-        if amor_model is None:
-            amor_model = AMOR(
-                width=24,
-                rb=rb,
-                k_in=k_in,
-                k_out=k_out,
-                layers=4,
-                dropout=0.0,
-                init_scale=0.1,
-                use_skip_connections=True,
-                use_batch_norm=False,
-                use_coordinates=False,
-            )
-        print("No AMOR checkpoint found, training...")
-        train_model(amor_model, train_loader, val_loader,
-                    checkpoint_path=str(amor_checkpoint), device=device)
-        amor_device = device
-
-    # Train PCANet
-    print("\nTraining PCANet...")
-    if pcanet_checkpoint.exists():
-        print(f"Loading PCANet checkpoint from {pcanet_checkpoint}")
-        pca_ckpt = torch.load(pcanet_checkpoint, map_location='cpu')
-        pca_state = pca_ckpt.get('model_state_dict', pca_ckpt)
-        ckpt_k_in = pca_state['enc_components_t'].shape[1]
-        ckpt_k_out = pca_state['dec_components'].shape[0]
-        pcanet_model = PCANet(
-            rb=rb,
-            k_in=ckpt_k_in,
-            k_out=ckpt_k_out,
-            hidden=1024,
-            depth=5,
-            dropout=0.0,
-            init_scale=0.1,
-        )
-        pcanet_model.load_state_dict(pca_state, strict=True)
-        try:
-            pcanet_model = pcanet_model.to(device)
-            pcanet_device = device
-            print("PCANet model loaded successfully")
-        except Exception as e:
-            if "out of memory" in str(e).lower() or "CUDA" in str(e):
-                print(f"CUDA OOM moving PCANet to device: {e}. Using CPU for PCANet.")
-                pcanet_model = pcanet_model.to('cpu')
-                pcanet_device = torch.device('cpu')
-            else:
-                raise
-    else:
-        pcanet_model = PCANet(
-            rb=rb,
-            k_in=144,
-            k_out=144,
-            hidden=1024,
-            depth=5,
-            dropout=0.0,
-            init_scale=0.1,
-        )
-        print("No PCANet checkpoint found, training...")
-        train_model(pcanet_model, train_loader, val_loader,
-                    checkpoint_path=str(pcanet_checkpoint), device=device)
-        pcanet_device = device
-
-    # Load datasets at training resolution plus four other grid sizes (five total)
-    train_res = int(X_train.shape[-1])  # assume square grid
-    resolutions = sorted(set([train_res, 50, 75, 150, 200]))
-    finest_res = max(resolutions)
-    print("\n" + "="*70)
-    print("TESTING ON DIFFERENT RESOLUTIONS")
-    print("="*70)
-    print(f"Training resolution: {train_res}x{train_res}. Test resolutions: {resolutions}.")
-
-    # Transfer strategies — match exactly the 4+1 methods from scratch/fenics_mesh_transfer_demo_no_dolfin.py
-    methods_fem = ['algebraic', 'l2_sparse', 'l2_dense', 'pseudoinverse', 'weighted_pseudoinverse']
-    strategy_fns = {
-        'algebraic':            strategy_algebraic,
-        'l2_sparse':            strategy_l2_sparse,
-        'l2_dense':             strategy_l2_dense,
-        'pseudoinverse':        strategy_pseudoinverse,
-        'weighted_pseudoinverse': strategy_weighted_pseudoinverse,
+    common = {
+        'seed': int(args.seed),
+        'train_resolution': train_res,
+        'train_data_path': data_path,
+        'n_train': int(len(train_idx)),
+        'metric': METRIC_NAME,
+        'unit': 'percent',
+        'normalization': NORMALIZATION,
+        'split_rule': SPLIT_RULE,
     }
-    results = {
-        'fno':    {m: {} for m in methods_fem},
-        'amor':  {m: {} for m in methods_fem},
-        'pcanet': {m: {} for m in methods_fem},
-    }
-    
-    for res in resolutions:
-        print(f"\nTesting on resolution {res}x{res}...")
+
+    # Native grid: identical for every strategy.
+    for name, (model, ckpt) in models.items():
+        errs = evaluate_model(model, X_test_n, Y_test_n, device, y_mean, y_std, batch_size=args.batch_size)
+        print(f"{name} native {train_res}x{train_res}: rel_l1={errs['rel_l1']:.4f}% "
+              f"rel_l2={errs['rel_l2']:.4f}%", flush=True)
+        _write_record(results_dir, {
+            'model': name, 'strategy': 'native', 'resolution': train_res,
+            'test_rel_l1_percent': errs['rel_l1'], 'test_rel_l2_percent': errs['rel_l2'],
+            'n_test': int(len(test_idx)), 'checkpoint': ckpt, 'data_path': data_path,
+            'test_set': f"sequential test indices [{test_idx[0]}:{test_idx[-1] + 1}] of the first {args.num_samples}",
+            **common,
+        })
+    del X_test_n, Y_test_n
+
+    for res in args.resolutions:
         if res == train_res:
-            X_res_norm = X_test_norm
-            Y_res_norm = Y_test_norm
-            print(f"Using base dataset test split: X={X_res_norm.shape}, Y={Y_res_norm.shape}")
-        else:
-            res_data_path = os.path.join(data_dir, f'nonlinear_fvar_5_flen_0.2_mvar_1_mlen_0.3_res{res}.npz')
-            if not os.path.exists(res_data_path):
-                print(f"Warning: {res_data_path} not found, skipping...")
-                continue
-            X_res, Y_res = load_dataset(res_data_path)
-            print(f"Loaded dataset: X={X_res.shape}, Y={Y_res.shape}")
-            X_res_norm = (X_res - x_mean) / (x_std + 1e-8)
-            Y_res_norm = (Y_res - y_mean) / (y_std + 1e-8)
-        
-        res_batch = 8 if res >= 150 else 16
-
-        # Apply all 5 FEM strategies to every model
-        for model_name, mdl, dev in [('fno', fno_model, device),
-                                      ('amor', amor_model, amor_device),
-                                      ('pcanet', pcanet_model, pcanet_device)]:
-            if mdl is None:
-                print(f"  {model_name.upper()} not available, skipping...")
-                for m in methods_fem:
-                    results[model_name][m][res] = None
-                continue
-            print(f"  Testing {model_name.upper()} with all FEM strategies...")
-            for method in methods_fem:
-                try:
-                    err_dict = strategy_fns[method](mdl, X_res_norm, Y_res_norm, train_res, dev, batch_size=res_batch)
-                    results[model_name][method][res] = err_dict
-                    print(f"    {method}: rel_l1={err_dict['rel_l1']:.6e}  rel_l2={err_dict['rel_l2']:.6e}")
-                except Exception as e:
-                    print(f"    {method} failed: {e}")
-                    import traceback
-                    traceback.print_exc()
-                    results[model_name][method][res] = None
-    
-    # Save results
-    results_path = results_dir / 'mesh_generalization_results.json'
-    with open(results_path, 'w') as f:
-        json.dump(results, f, indent=2)
-    print(f"\nResults saved to {results_path}")
-    
-    # Helper: get rel_l2 from result entry (for plotting)
-    def _rel_l2(entry):
-        return entry['rel_l2'] if isinstance(entry, dict) and entry is not None else None
-
-    # Results summary .md: both rel L1 and rel L2 for all 5 resolutions and all methods
-    def _fmt(e):
-        if e is None:
-            return "—"
-        if isinstance(e, dict):
-            return f"L1={e['rel_l1']:.4e} L2={e['rel_l2']:.4e}"
-        return f"{e:.4e}"
-    md_lines = [
-        "# Mesh generalization results",
-        "",
-        f"Training resolution: {train_res}×{train_res}. Test resolutions: {resolutions}. Transfer strategies: A=algebraic, B=l2_sparse, C=l2_dense, D=pseudoinverse, D+=weighted_pseudoinverse.",
-        "",
-        "## Relative L1 and L2 by resolution",
-        "",
-    ]
-    md_lines.append("| Resolution | " + " | ".join([f"FNO {m}" for m in methods_fem]) + " | " + " | ".join([f"AMOR {m}" for m in methods_fem]) + " | " + " | ".join([f"PCANet {m}" for m in methods_fem]) + " |")
-    md_lines.append("|------------|" + "--------------|" * (len(methods_fem) * 3) + "")
-    for r in sorted(resolutions):
-        row = [str(r)]
-        for m in methods_fem:
-            row.append(_fmt(results['fno'][m].get(r)))
-        for m in methods_fem:
-            row.append(_fmt(results['amor'][m].get(r)))
-        for m in methods_fem:
-            row.append(_fmt(results['pcanet'][m].get(r)))
-        md_lines.append("| " + " | ".join(row) + " |")
-    md_lines.extend(["", "## Files", "", "- mesh_generalization_results.json", ""])
-    with open(results_dir / 'results.md', 'w') as f:
-        f.write("\n".join(md_lines))
-    print(f"Results summary saved to {results_dir / 'results.md'}")
-
-    print("\n" + "="*70)
-    print("COMPLETE")
-    print("="*70)
+            continue
+        res_path = expand(args.res_data_template).format(res=res)
+        if not os.path.isfile(res_path):
+            print(f"Missing {res_path}, skipping resolution {res}", flush=True)
+            continue
+        X_res, Y_res = load_dataset(res_path)
+        X_res_n = (X_res - x_mean) / x_std
+        Y_res_n = (Y_res - y_mean) / y_std
+        del X_res, Y_res
+        print(f"\nResolution {res}x{res}: n_test={len(X_res_n)}", flush=True)
+        for name, (model, ckpt) in models.items():
+            for strategy in args.strategies:
+                if strategy == 'dual_pinv':
+                    if name == 'FNO':
+                        print("  FNO dual_pinv: not applicable (no reduced basis), skipped", flush=True)
+                        continue
+                    transferred = l2_projection(
+                        model, X_res_n, Y_res_n, None, None,
+                        target_res=(res, res), device=device, batch_size=args.batch_size,
+                        dual_encoder=True, return_model=True,
+                    )
+                    errs = evaluate_model(transferred, X_res_n, Y_res_n, device, y_mean, y_std,
+                                          batch_size=args.batch_size)
+                    del transferred
+                    if device.type == 'cuda':
+                        torch.cuda.empty_cache()
+                else:
+                    errs = FEM_STRATEGY_FNS[strategy](model, X_res_n, Y_res_n, train_res, device,
+                                                      batch_size=args.batch_size, y_mean=y_mean, y_std=y_std)
+                print(f"  {name} {strategy}: rel_l1={errs['rel_l1']:.4f}% rel_l2={errs['rel_l2']:.4f}%",
+                      flush=True)
+                _write_record(results_dir, {
+                    'model': name, 'strategy': strategy, 'resolution': int(res),
+                    'test_rel_l1_percent': errs['rel_l1'], 'test_rel_l2_percent': errs['rel_l2'],
+                    'n_test': int(len(X_res_n)), 'checkpoint': ckpt, 'data_path': res_path,
+                    'test_set': f"all {len(X_res_n)} samples of the resolution file",
+                    **common,
+                })
 
 
 if __name__ == '__main__':

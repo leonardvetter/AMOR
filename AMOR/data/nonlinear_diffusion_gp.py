@@ -105,8 +105,8 @@ def sample_gp_on_grid(
 
 
 def dataset_basename(fvar: float, flen: float, mvar: float, mlen: float, suffix: str = "") -> str:
-    """Filename stem: nonlinear_fvar_*_flen_*_mvar_*_mlen_*[+_suffix]."""
-    base = f"nonlinear_fvar_{fvar}_flen_{flen}_mvar_{mvar}_mlen_{mlen}"
+    """Filename stem: nonlinear_fvar_*_flen_*_mvar_*_mlen_*[+_suffix], values in ``{:g}`` format."""
+    base = f"nonlinear_fvar_{fvar:g}_flen_{flen:g}_mvar_{mvar:g}_mlen_{mlen:g}"
     if suffix:
         base = f"{base}_{suffix}"
     return base

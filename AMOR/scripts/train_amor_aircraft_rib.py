@@ -5,7 +5,16 @@ Datasets
   cantilever_tip  mass-PCA, scalar-load FiLM, optional mesh bases
   bcfield         --mass_pca: consistent P1 mass-PCA; else Euclidean --pca_npz bundle
 
-Tip defaults: mass-PCA, FiLM on, coordinates off, batch-norm off.
+Tip defaults: mass-PCA, FiLM on, coordinates off, batch-norm off, k_in/k_out
+100/30, width 16, 4 blocks, factorized coefficient tensors.
+bcfield defaults: k_in/k_out 15/2, width 24, 5 blocks (aero, mixed); the
+multipatch runs use --layers 6.
+
+Split: seeded permutation (70/20/10) with ``--split_seed`` (default 42),
+independent of the run seed; normalization, batch order
+(``AMOR.data.splits.DATA_SEED``) and fixed-basis RNG (``--split_seed``) do not
+depend on ``--seed``, which sets the weight initialization and the random
+initialization of learned bases. Timings follow ``AMOR.training.protocol_timing``.
 """
 
 from __future__ import annotations
@@ -17,7 +26,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 
 import numpy as np
 
@@ -41,7 +50,9 @@ from AMOR.data.aircraft_rib_dataset import (  # noqa: E402
     normalize_per_channel,
     split_indices,
 )
+from AMOR.data.splits import apply_weight_seed, shuffle_generator  # noqa: E402
 from AMOR.paths import expand  # noqa: E402
+from AMOR.training.protocol_timing import EpochClock, time_inference, timing_record  # noqa: E402
 from AMOR.training.slurm import eval_deadline_walltime  # noqa: E402
 
 LEARNED = ("learned_qr", "learned_cayley")
@@ -82,38 +93,6 @@ def _build_tip_targets(d: Dict[str, np.ndarray]) -> np.ndarray:
     return np.transpose(u, (0, 2, 1)).astype(np.float32)
 
 
-def _split_indices(n: int, seed: int, train_frac: float, val_frac: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    if n <= 0:
-        raise ValueError("Need at least 1 sample.")
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n)
-    n_train = int(train_frac * n)
-    n_val = int(val_frac * n)
-    if n_train <= 0:
-        n_train = 1
-        n_val = max(0, min(n - n_train, n_val))
-    tr = perm[:n_train]
-    va = perm[n_train:n_train + n_val]
-    te = perm[n_train + n_val:]
-    return tr, va, te
-
-
-def _normalize_per_channel(x: np.ndarray, y: np.ndarray, tr_idx: np.ndarray):
-    x_mu = x[tr_idx].mean(axis=(0, 2), keepdims=True)
-    x_std = x[tr_idx].std(axis=(0, 2), keepdims=True) + 1e-8
-    y_mu = y[tr_idx].mean(axis=(0, 2), keepdims=True)
-    y_std = y[tr_idx].std(axis=(0, 2), keepdims=True) + 1e-8
-    xn = (x - x_mu) / x_std
-    yn = (y - y_mu) / y_std
-    stats = {
-        "x_mu": x_mu.astype(np.float32),
-        "x_std": x_std.astype(np.float32),
-        "y_mu": y_mu.astype(np.float32),
-        "y_std": y_std.astype(np.float32),
-    }
-    return xn.astype(np.float32), yn.astype(np.float32), stats
-
-
 def train_model(
     model: nn.Module,
     train_loader: DataLoader,
@@ -139,6 +118,7 @@ def train_model(
     best_state = copy.deepcopy(model.state_dict())
     best_val_rel_l1, best_epoch, wait = float("inf"), 0, 0
     t0 = time.time()
+    clock = EpochClock(device)
     stopped_by_slurm_budget = False
     has_val = len(val_loader.dataset) > 0
 
@@ -149,6 +129,7 @@ def train_model(
             break
         model.train()
         train_loss = 0.0
+        clock.start()
         for xb, yb, fb in train_loader:
             xb, yb, fb = xb.to(device), yb.to(device), fb.to(device)
             opt.zero_grad()
@@ -158,6 +139,7 @@ def train_model(
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
             opt.step()
             train_loss += float(loss.item()) * xb.size(0)
+        clock.stop()
         train_loss /= max(1, len(train_loader.dataset))
 
         if has_val:
@@ -199,7 +181,7 @@ def train_model(
             break
 
     model.load_state_dict(best_state)
-    return best_val_rel_l1, best_epoch + 1, time.time() - t0, stopped_by_slurm_budget
+    return best_val_rel_l1, best_epoch + 1, time.time() - t0, stopped_by_slurm_budget, clock.times
 
 
 def compute_rel_metrics_normalized(model, loader, device):
@@ -260,6 +242,7 @@ def _loader_for_indices(xn, yn, film, idx, batch_size, shuffle=False):
         ),
         batch_size=batch_size,
         shuffle=shuffle,
+        generator=shuffle_generator() if shuffle else None,
     )
 
 
@@ -350,22 +333,8 @@ def fit_tip_basis(bt, xtr4, ytr4, nodes, elems, mass_nodes, k_in, k_out, seed, d
     )
 
 
-@torch.no_grad()
-def infer_ms(model, loader, dev):
-    model.eval()
-    xb, _, fb = next(iter(loader))
-    xb, fb = xb.to(dev), fb.to(dev)
-    bs = xb.size(0)
-    for _ in range(2):
-        model(xb, fb)
-    if dev.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.time()
-    for _ in range(5):
-        model(xb, fb)
-    if dev.type == "cuda":
-        torch.cuda.synchronize()
-    return (time.time() - t0) / (5 * bs) * 1000
+def _film_forward(model, batch):
+    return model(batch[0], batch[2])
 
 
 def _run_tip(args, device, eval_deadline_ts):
@@ -392,8 +361,9 @@ def _run_tip(args, device, eval_deadline_ts):
         flush=True,
     )
 
-    tr_idx, va_idx, te_idx = _split_indices(s, args.seed, args.train_frac, args.val_frac)
-    xn, yn, stats = _normalize_per_channel(x, y, tr_idx)
+    tr_idx, va_idx, te_idx = split_indices(s, args.split_seed, args.train_frac, args.val_frac)
+    xn, yn, stats = normalize_per_channel(x, y, tr_idx)
+    xn, yn = xn.astype(np.float32), yn.astype(np.float32)
     l_mu = float(np.mean(l[tr_idx]))
     l_std = float(np.std(l[tr_idx]) + 1e-8)
     film = ((l - l_mu) / l_std).astype(np.float32)[:, None]
@@ -404,9 +374,10 @@ def _run_tip(args, device, eval_deadline_ts):
 
     xtr4 = xn[tr_idx][:, :, :, None]
     ytr4 = yn[tr_idx][:, :, :, None]
+    basis_seed = args.seed if args.basis_type in LEARNED else args.split_seed
     rb = fit_tip_basis(
         args.basis_type, xtr4, ytr4, nodes, elems, mass_nodes,
-        args.k_in, args.k_out, args.seed,
+        args.k_in, args.k_out, basis_seed,
         dis_rows_path=getattr(args, "dis_rows_path", None),
     )
     k_in = min(args.k_in, rb.pca_in.n_components_)
@@ -418,6 +389,7 @@ def _run_tip(args, device, eval_deadline_ts):
     fact = getattr(args, "use_factorized_weights", "auto")
     if isinstance(fact, str):
         fact = {"auto": "auto", "true": True, "false": False}.get(fact, fact)
+    apply_weight_seed(args.seed)
     model = AMOR(
         width=args.width, rb=rb, k_in=k_in, k_out=k_out, layers=args.layers,
         dropout=args.dropout, init_scale=args.init_scale, use_skip_connections=True,
@@ -430,13 +402,13 @@ def _run_tip(args, device, eval_deadline_ts):
     )
     print(f"params={sum(p.numel() for p in model.parameters()):,}", flush=True)
 
-    es_patience = (args.epochs + 1) if learned else args.early_stopping_patience
-    best_val, best_ep, ttrain, stopped = train_model(
+    best_val, best_ep, ttrain, stopped, epoch_times = train_model(
         model, train_loader, val_loader,
         epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
-        max_grad_norm=args.max_grad_norm, early_stopping_patience=es_patience,
+        max_grad_norm=args.max_grad_norm, early_stopping_patience=args.early_stopping_patience,
         device=device, eval_deadline_ts=eval_deadline_ts,
     )
+    timing = timing_record(epoch_times, time_inference(model, test_loader, device, forward=_film_forward))
     te_l1n, te_l2n = compute_rel_metrics_normalized(model, test_loader, device)
     te_l1p, te_l2p = compute_rel_metrics(model, test_loader, device, stats["y_mu"], stats["y_std"])
     tr_l1, tr_l2 = compute_rel_metrics_normalized(model, train_loader, device)
@@ -445,9 +417,8 @@ def _run_tip(args, device, eval_deadline_ts):
     tag = args.tag or args.basis_type
     basis_run = args.basis_type != "pca" or args.tag is not None
     if basis_run:
-        ckpt_path = os.path.join(args.checkpoint_dir, f"amor_rib_{tag}_best.pt")
-        summary_path = os.path.join(args.checkpoint_dir, f"amor_rib_{tag}_metrics.json")
-        infer = infer_ms(model, test_loader, device)
+        ckpt_path = os.path.join(args.checkpoint_dir, f"amor_rib_{tag}_s{args.seed}_best.pt")
+        summary_path = os.path.join(args.checkpoint_dir, f"amor_rib_{tag}_s{args.seed}_metrics.json")
         summary = {
             "dataset": "aircraft_rib_cantilever_tip",
             "data_path": args.data_path,
@@ -470,16 +441,19 @@ def _run_tip(args, device, eval_deadline_ts):
             "test_rel_l2": float(te_l2p),
             "test_rel_l1_normalized": float(te_l1n),
             "test_rel_l2_normalized": float(te_l2n),
-            "train_sec_per_epoch": ttrain / max(1, best_ep),
-            "inference_ms_per_sample": infer,
+            "use_factorized_weights": str(fact),
+            "num_params": int(sum(p.numel() for p in model.parameters())),
+            "seed": int(args.seed),
+            "split_seed": int(args.split_seed),
+            **timing,
             "training_time_sec": ttrain,
             "split": {"train": int(len(tr_idx)), "val": int(len(va_idx)), "test": int(len(te_idx))},
             "stopped_by_slurm_time_budget": bool(stopped),
         }
         torch.save({"model_state_dict": model.state_dict(), **summary}, ckpt_path)
     else:
-        ckpt_path = os.path.join(args.checkpoint_dir, "amor_aircraft_rib_linear_best.pt")
-        summary_path = os.path.join(args.checkpoint_dir, "amor_aircraft_rib_linear_summary.json")
+        ckpt_path = os.path.join(args.checkpoint_dir, f"amor_aircraft_rib_linear_s{args.seed}_best.pt")
+        summary_path = os.path.join(args.checkpoint_dir, f"amor_aircraft_rib_linear_s{args.seed}_summary.json")
         torch.save(
             {
                 "model_state_dict": model.state_dict(),
@@ -523,6 +497,7 @@ def _run_tip(args, device, eval_deadline_ts):
                     "out_channels": int(rb.out_channels),
                 },
                 "seed": int(args.seed),
+                "split_seed": int(args.split_seed),
             },
             ckpt_path,
             pickle_protocol=4,
@@ -552,6 +527,11 @@ def _run_tip(args, device, eval_deadline_ts):
             "use_film_conditioning": use_film,
             "film_hidden": int(args.film_hidden),
             "use_mass_weighted_pca": True,
+            "use_factorized_weights": str(fact),
+            "num_params": int(sum(p.numel() for p in model.parameters())),
+            "seed": int(args.seed),
+            "split_seed": int(args.split_seed),
+            **timing,
             "stopped_by_slurm_time_budget": bool(stopped),
             "time_buffer_sec": float(args.time_buffer_sec),
         }
@@ -571,7 +551,7 @@ def _run_bcfield(args, device, eval_deadline_ts):
     case = np.asarray(d["load_case_id"], dtype=np.float32).reshape(-1)[:n_use]
     print(f"samples={n_use} nodes={x.shape[2]} in_ch={x.shape[1]} out_ch={y.shape[1]}", flush=True)
 
-    tr_idx, va_idx, te_idx = split_indices(n_use, args.seed, args.train_frac, args.val_frac)
+    tr_idx, va_idx, te_idx = split_indices(n_use, args.split_seed, args.train_frac, args.val_frac)
     xn, yn, stats_re = normalize_per_channel(x, y, tr_idx)
     del x, y
     mass_kind = "euclidean"
@@ -582,7 +562,7 @@ def _run_bcfield(args, device, eval_deadline_ts):
         elems = np.asarray(d["elements"], dtype=np.int64)
         xtr4 = xn[tr_idx][:, :, :, None]
         ytr4 = yn[tr_idx][:, :, :, None]
-        rb = PCAReducerMultiChannelMass(svd_solver="randomized", random_state=args.seed).fit(
+        rb = PCAReducerMultiChannelMass(svd_solver="randomized", random_state=args.split_seed).fit(
             xtr4, ytr4,
             k_in=int(args.k_in),
             k_out=int(max(args.k_in, args.k_out)),
@@ -602,10 +582,10 @@ def _run_bcfield(args, device, eval_deadline_ts):
         if not args.pca_npz:
             raise SystemExit("--dataset bcfield requires --pca_npz or --mass_pca")
         rb, stats, film_norm, pca_meta = PCAReducerMultiChannel.load_training_bundle(args.pca_npz)
-        if pca_meta["seed"] != args.seed or pca_meta["train_frac"] != args.train_frac or pca_meta["val_frac"] != args.val_frac:
+        if pca_meta["seed"] != args.split_seed or pca_meta["train_frac"] != args.train_frac or pca_meta["val_frac"] != args.val_frac:
             raise ValueError(
                 f"PCA bundle split meta {pca_meta['seed']},{pca_meta['train_frac']},{pca_meta['val_frac']} "
-                f"!= train args {args.seed},{args.train_frac},{args.val_frac}"
+                f"!= train args {args.split_seed},{args.train_frac},{args.val_frac}"
             )
         if rb.shape_[0] != x.shape[2] or rb.n_channels != x.shape[1] or rb.out_channels != y.shape[1]:
             raise ValueError(
@@ -631,6 +611,7 @@ def _run_bcfield(args, device, eval_deadline_ts):
     print(f"PCA clamp k_in={k_in} k_out={k_out}", flush=True)
 
     fact = {"auto": "auto", "true": True, "false": False}[args.use_factorized_weights]
+    apply_weight_seed(args.seed)
     model = AMOR(
         width=args.width, rb=rb, k_in=k_in, k_out=k_out, layers=args.layers,
         dropout=args.dropout, init_scale=args.init_scale, use_skip_connections=True,
@@ -649,12 +630,13 @@ def _run_bcfield(args, device, eval_deadline_ts):
         if not torch.isfinite(p0).all():
             raise RuntimeError(f"Non-finite pred on first batch: max={p0.abs().max().item()}")
 
-    best_val, best_ep, train_time, stopped = train_model(
+    best_val, best_ep, train_time, stopped, epoch_times = train_model(
         model, train_loader, val_loader,
         epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
         max_grad_norm=args.max_grad_norm, early_stopping_patience=args.early_stopping_patience,
         device=device, eval_deadline_ts=eval_deadline_ts,
     )
+    timing = timing_record(epoch_times, time_inference(model, test_loader, device, forward=_film_forward))
     tr_l1, tr_l2 = compute_rel_metrics_normalized(model, train_loader, device)
     va_l1, va_l2 = compute_rel_metrics_normalized(model, val_loader, device)
     te_l1, te_l2 = compute_rel_metrics(model, test_loader, device, stats["y_mu"], stats["y_std"])
@@ -677,7 +659,7 @@ def _run_bcfield(args, device, eval_deadline_ts):
     te1_idx, te1_l1, te1_l2 = _case(1)
     te2_idx, te2_l1, te2_l2 = _case(2)
 
-    ckpt = os.path.join(args.checkpoint_dir, "amor_aircraft_rib_bcfield_best.pt")
+    ckpt = os.path.join(args.checkpoint_dir, f"amor_aircraft_rib_bcfield_s{args.seed}_best.pt")
     torch.save(
         {
             "model_state_dict": model.state_dict(),
@@ -691,6 +673,9 @@ def _run_bcfield(args, device, eval_deadline_ts):
             "pca_npz": None if args.mass_pca else os.path.abspath(args.pca_npz),
             "mass_matrix": mass_kind,
             "data_path": args.data_path,
+            "use_factorized_weights": args.use_factorized_weights,
+            "seed": int(args.seed),
+            "split_seed": int(args.split_seed),
         },
         ckpt,
     )
@@ -732,16 +717,19 @@ def _run_bcfield(args, device, eval_deadline_ts):
         "use_batch_norm": False,
         "blocks": int(args.layers),
         "seed": int(args.seed),
+        "split_seed": int(args.split_seed),
         "epochs": int(args.epochs),
         "num_params": int(sum(p.numel() for p in model.parameters())),
         "training_time_sec": float(train_time),
-        "train_sec_per_epoch": float(train_time) / max(1, int(best_ep)),
-        "inference_ms_per_sample": float(infer_ms(model, test_loader, device)),
-        "split_rule": f"rng permutation seed={args.seed} train_frac={args.train_frac} val_frac={args.val_frac}",
+        **timing,
+        "split_rule": (
+            f"rng permutation split_seed={args.split_seed} train_frac={args.train_frac} "
+            f"val_frac={args.val_frac}; independent of the run seed"
+        ),
         "checkpoint": ckpt,
         "stopped_by_slurm_time_budget": bool(stopped),
     }
-    summary_path = os.path.join(args.checkpoint_dir, "amor_aircraft_rib_bcfield_summary.json")
+    summary_path = os.path.join(args.checkpoint_dir, f"amor_aircraft_rib_bcfield_s{args.seed}_summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     print(f"Saved {ckpt}", flush=True)
@@ -765,7 +753,9 @@ def main() -> None:
     p.add_argument("--weight_decay", type=float, default=1e-4)
     p.add_argument("--max_grad_norm", type=float, default=3.0)
     p.add_argument("--early_stopping_patience", type=int, default=50)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seed", type=int, default=42, help="weight initialization and learned-basis init")
+    p.add_argument("--split_seed", type=int, default=42,
+                   help="train/val/test permutation and fixed-basis RNG (independent of --seed)")
     p.add_argument("--train_frac", type=float, default=0.7)
     p.add_argument("--val_frac", type=float, default=0.2)
     p.add_argument("--width", type=int, default=None)
@@ -773,8 +763,8 @@ def main() -> None:
     p.add_argument(
         "--use_factorized_weights",
         choices=("auto", "true", "false"),
-        default="auto",
-        help="Factorized T (default auto).",
+        default=None,
+        help="Factorized T (default: true for cantilever_tip, auto for bcfield).",
     )
     p.add_argument("--k_in", type=int, default=None)
     p.add_argument("--k_out", type=int, default=None)
@@ -806,6 +796,8 @@ def main() -> None:
             args.k_in = 100
         if args.k_out is None:
             args.k_out = 30
+        if args.use_factorized_weights is None:
+            args.use_factorized_weights = "true"
         if args.time_buffer_sec is None:
             args.time_buffer_sec = float(
                 os.environ.get("AMOR_SLURM_BUFFER_SEC")
@@ -822,11 +814,13 @@ def main() -> None:
         if args.width is None:
             args.width = 24
         if args.layers is None:
-            args.layers = 4
+            args.layers = 5
         if args.k_in is None:
             args.k_in = 15
         if args.k_out is None:
             args.k_out = 2
+        if args.use_factorized_weights is None:
+            args.use_factorized_weights = "auto"
         if args.time_buffer_sec is None:
             args.time_buffer_sec = 900.0
         if args.use_solve_ok_only is None:
@@ -838,7 +832,7 @@ def main() -> None:
 
     if args.dataset == "cantilever_tip" and args.skip_if_exists:
         tag = args.tag or args.basis_type
-        mp = os.path.join(args.checkpoint_dir, f"amor_rib_{tag}_metrics.json")
+        mp = os.path.join(args.checkpoint_dir, f"amor_rib_{tag}_s{args.seed}_metrics.json")
         if os.path.isfile(mp):
             print(f"Skip {mp}", flush=True)
             return

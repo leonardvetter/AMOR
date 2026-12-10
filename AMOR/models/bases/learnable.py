@@ -4,6 +4,10 @@ Row-orthonormal (k, D) bases with encode/decode. With a mass matrix the
 orthonormality and the encode inner product are M-weighted (Φ M Φᵀ = I).
 ``mass_matrix`` may be any SPD sparse/dense operator; a 1-d vector is treated
 as a lumped diagonal only as a fallback.
+
+M-orthonormalization of the raw rows Ξ is unpivoted M-weighted QR computed as
+Cholesky QR in float64: G = Ξ M Ξᵀ = L Lᵀ, Φ = L⁻¹ Ξ. Mass products use torch
+sparse tensors, so gradients reach Ξ, the Cayley parameters, and the input.
 """
 
 from __future__ import annotations
@@ -44,7 +48,9 @@ class LearnableOrthonormalBasis(nn.Module):
                 M = sp.csr_matrix(np.asarray(M, dtype=np.float64))
             else:
                 M = M.tocsr()
-            object.__setattr__(self, "_mass_sp", M)
+            from AMOR.models.mass.mesh_mass import TorchSparseMass
+
+            object.__setattr__(self, "_mass_sp", TorchSparseMass(M))
             # Row-sum lumping stored for QR whitening init only when needed.
             lump = np.asarray(M.sum(axis=1)).reshape(-1).astype(np.float32)
             self.register_buffer("mass_diag", torch.from_numpy(lump))
@@ -89,13 +95,7 @@ class LearnableOrthonormalBasis(nn.Module):
         x_c = x - self.mean[:d]
         M = getattr(self, "_mass_sp", None)
         if M is not None:
-            xc = x_c.detach().cpu().numpy()
-            Md = M[:d, :d] if (M.shape[0] != d or M.shape[1] != d) else M
-            Mx = Md @ xc.T  # (d, B)
-            z = (c[:, :d].detach().cpu().numpy() @ Mx).T
-            return torch.from_numpy(np.asarray(z, dtype=np.float32)).to(
-                device=x.device, dtype=x.dtype
-            )
+            return M.rows_times_mass(x_c, d) @ c[:, :d].T
         if self.mass_diag is None:
             return x_c @ c[:, :d].T
         w = self.mass_diag[:d]
@@ -106,15 +106,15 @@ class LearnableOrthonormalBasis(nn.Module):
         return z @ c[:, :d_out] + self.mean[:d_out]
 
     def _qr_rows(self, raw: torch.Tensor) -> torch.Tensor:
-        """Orthonormal rows; M-orthonormal via Gram when a mass matrix is set."""
+        """Orthonormal rows; M-orthonormal by float64 Cholesky QR when a mass matrix is set."""
         M = getattr(self, "_mass_sp", None)
         if M is not None:
-            from AMOR.models.dis_dual import m_orthonormalize_rows_general
-
-            rows = raw.detach().cpu().numpy().astype(np.float64)
-            Md = M[: rows.shape[1], : rows.shape[1]]
-            out = m_orthonormalize_rows_general(rows, Md)
-            return torch.from_numpy(out.astype(np.float32)).to(device=raw.device, dtype=raw.dtype)
+            rows = raw.to(torch.float64)
+            gram = M.rows_times_mass(rows, rows.shape[1]) @ rows.T
+            gram = 0.5 * (gram + gram.T)
+            chol = torch.linalg.cholesky(gram)
+            out = torch.linalg.solve_triangular(chol, rows, upper=False)
+            return out.to(raw.dtype)
         if self.mass_diag is None:
             q, _ = torch.linalg.qr(raw.T, mode="reduced")
             return q.T

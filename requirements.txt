@@ -13,4 +13,4 @@ meshio
 gmsh
 FiPy
 jax
-neuraloperator  # 3D FNO baseline (FlowBench / elastostatics)
+neuraloperator  # FNO baselines (2D and 3D)

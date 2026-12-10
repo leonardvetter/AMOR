@@ -91,11 +91,10 @@ AMOR/
     amor.py             # unified AMOR
     PCAReducer.py       # 2D / mesh PCA (+ mass-weighted PCA)
     PCAReducerVolume.py # 3D volume PCA
-    FNO_model.py        # 2D FNO baseline
-    FNO3d_neuralop.py   # 3D FNO baseline
+    FNO_neuralop.py     # 2D and 3D FNO baselines (neuraloperator)
     PCANet.py
     bases/              # PCA helpers, polynomials, Laplacian, learnable QR/Cayley
-    mass/               # lumped nodal mass helper
+    mass/               # consistent/lumped P1 mass, torch sparse mass products
   training/             # shared loops, metrics, checkpoint helpers
   data/                 # generators and loaders (no binaries)
   scripts/              # train / eval / fit / timing entry points
@@ -135,14 +134,18 @@ After downloading Zenodo into `$AMOR_DATA_ROOT`, the trainers expect names such 
 - `nonlinear_fvar_*.npz`
 - `2D_NS_Re{40,500,5000}.npy` (Kolmogorov; separate Zenodo)
 - `3d_elastostatics/elastostatics3d_*.npz`
-- FlowBench LDC under the path used by `train_flowbench_ldc3d_single.py --data-dir`
+- FlowBench LDC (`LDC_3d_X.npz`, `LDC_3d_Y.npz`) under `train_flowbench_ldc3d_single.py --data-dir` (default `$AMOR_SCRATCH_DATA/FlowBench/LDC_NS_3D`). The archives are deflate-compressed and cannot be memory-mapped; on first use the trainer extracts them once to `.npy` files in `<data-dir>_npy` (about 50 GB) and memory-maps those.
 - `aircraft_rib/datasets/aircraft_rib_*.npz`
 
 ## Reproduce paper experiments
 
-On structured 2D benchmarks, AMOR and PCANet use `k_in = k_out = 144` and FNO uses `12×12` Fourier modes unless a trainer overrides them. Width and depth follow each script (paper, Table B.8). AMOR `layers` is the **total** number of nonlocal blocks including the input→output transition (`block0` + transition + `layers-2` output residual blocks). Reported `test_rel_l1` / `test_rel_l2` are relative errors in physical units after undoing the train-set z-score.
+On structured 2D benchmarks, AMOR and PCANet use `k_in = k_out = 144` and FNO (`neuraloperator`, `n_modes=(12, 12)`) uses `12×12` Fourier modes unless a trainer overrides them. Width and depth follow each script (paper, Table B.8). AMOR `layers` is the **total** number of nonlocal blocks including the input→output transition (`block0` + transition + `layers-2` output residual blocks). Reported `test_rel_l1` / `test_rel_l2` are relative errors in physical units after undoing the train-set z-score.
 
-As in the paper (Sec. 3.2 and Appendix B.2), coefficient tensors are factorized whenever $k_{\mathrm{enc}}k_{\mathrm{dec}}>10^4$; all reported AMOR runs use factorized tensors except Elastostatics and the aircraft rib. `AMOR.models.amor.AMOR` defaults to `use_factorized_weights="auto"` with threshold `10000`. Helmholtz, nonlinear diffusion, Kolmogorov, and FlowBench use that rule, so $144^2$ and $360\times100$ are factorized. Geo-FNO training forces factorized tensors. Basis ablations pass `--use_factorized_weights true` to the `train_amor_*_basis.py` entry points.
+As in the paper (Sec. 3.2 and Appendix B.2), coefficient tensors are factorized whenever $k_{\mathrm{enc}}k_{\mathrm{dec}}>10^4$. `AMOR.models.amor.AMOR` defaults to `use_factorized_weights="auto"` with threshold `10000` (strict inequality). Helmholtz, nonlinear diffusion, Kolmogorov, and FlowBench use that rule, so $144^2$ and $360\times100$ are factorized. The aircraft-rib cantilever tip ($100\times30$ modes) defaults to `--use_factorized_weights true`; the bcfield rib models ($15\times2$, $30\times5$) use the auto rule and are dense. Elastostatics defaults to dense tensors (`--factorized-weights true` for the factorized variant). Geo-FNO training forces factorized tensors. Basis ablations pass `--use_factorized_weights true` to the `train_amor_*_basis.py` entry points.
+
+**Splits and seeds.** `AMOR.data.splits` defines the protocol: the first 70% of the samples train, the next 20% validate, the rest test. Normalization statistics (per channel, train split), batch order (fixed generator seed `DATA_SEED`), and the RNG of fixed bases do not depend on the run seed; `--seed` sets the weight initialization (and the random initialization of learned bases). Exceptions: Kolmogorov permutes the snapshot pairs with the fixed seed 42; FlowBench assigns whole geometries to the three parts with a permutation fixed by `--split-seed` (default 42); the aircraft rib permutes samples with `--split_seed` (default 42), because its datasets concatenate load scenarios; Geo-FNO uses the published split. Checkpoints and result files carry the run seed (`_s{seed}`; Geo-FNO `_seed{seed}`).
+
+**Timing.** All trainers report `train_sec_per_epoch` as the mean wall-clock time of epochs 2 to 6 of the training pass only (no validation or metric passes) and `inference_ms_per_sample` as the median forward time over 100 batches after 20 warm-up batches, with the batches resident on the GPU, divided by the batch size (`AMOR/training/protocol_timing.py`). Both models run in eager mode; AMOR block gradient checkpointing is off unless `AMOR_BLOCK_CHECKPOINT=1` (FlowBench: `--block-checkpoint`). With `AMOR_PROTOCOL_OUT=<dir>` set, a trainer builds its model and runs only the stand-alone 6-epoch timing protocol.
 
 | Experiment | Command |
 |---|---|
@@ -154,20 +157,21 @@ As in the paper (Sec. 3.2 and Appendix B.2), coefficient tensors are factorized 
 | Kolmogorov FNO / PCANet | `python AMOR/scripts/train_kolmogorov.py --re {40,500,5000} --models {FNO,PCANet}` |
 | Basis ablations (2D) | `python AMOR/scripts/train_amor_{helmholtz,kolmogorov_Re40,nonlinear_diffusion}_basis.py --basis_type …` |
 | DIS bases | `python AMOR/scripts/fit_{helmholtz,nonlinear_diffusion}_dis_basis.py` |
-| Elastostatics accuracy | `python AMOR/scripts/train_elastostatics_single.py --model {AMOR,FNO} --N 64 --data-path $AMOR_SCRATCH_DATA/3d_elastostatics/elastostatics3d_N64_n1000.npz --pca-j 0.999 --train-frac 0.7 --val-frac 0.2`. Extra seeds: `--seed S` (split seed stays 42). |
+| Elastostatics accuracy | `python AMOR/scripts/train_elastostatics_single.py --model {AMOR,FNO} --N 64 --data-path $AMOR_SCRATCH_DATA/3d_elastostatics/elastostatics3d_N64_n1000.npz --pca-j 0.999`. Extra seeds: `--seed S`. |
 | Elastostatics timing | `python AMOR/scripts/bench_elastostatics_timing_scaling.py` |
-| FlowBench LDC 3D | `python AMOR/scripts/train_flowbench_ldc3d_single.py --model AMOR --basis-type laplacian --k-in 360 --k-out 100 --no-block-checkpoint` |
-| FlowBench, extra seeds on split 42 | same, plus `--seed S --split-seed 42` |
-| Aircraft rib tip (mass-PCA) | `python AMOR/scripts/train_amor_aircraft_rib.py --dataset cantilever_tip --k_in 100 --k_out 30 --width 16 --layers 4` |
+| FlowBench LDC 3D | `python AMOR/scripts/train_flowbench_ldc3d_single.py --model {AMOR,FNO} --basis-type laplacian --k-in 360 --k-out 100` |
+| FlowBench, extra seeds | same, plus `--seed S` (geometry split stays `--split-seed 42`) |
+| FlowBench re-evaluation | `python AMOR/scripts/eval_flowbench_ldc3d.py --results-dir …` |
+| Aircraft rib tip (mass-PCA) | `python AMOR/scripts/train_amor_aircraft_rib.py --dataset cantilever_tip --k_in 100 --k_out 30 --width 16 --layers 4 --use_factorized_weights true` |
 | Rib tip basis sweep | `python AMOR/scripts/train_amor_aircraft_rib.py --basis_type learned_qr` |
-| Rib distributed aero / mixed | `python AMOR/scripts/fit_aircraft_rib_bcfield_pca.py --data_path …` then `train_amor_aircraft_rib.py --dataset bcfield --k_in 15 --k_out 2 --width 24 --layers 4 --data_path … --checkpoint_dir … --pca_npz …` |
-| Rib multipatch bracket | same, with `--k_in 30 --k_out 5 --width 32 --layers 5` |
+| Rib distributed aero / mixed | `python AMOR/scripts/fit_aircraft_rib_bcfield_pca.py --data_path …` then `train_amor_aircraft_rib.py --dataset bcfield --k_in 15 --k_out 2 --width 24 --layers 5 --data_path … --checkpoint_dir … --pca_npz …` |
+| Rib multipatch bracket | same, with `--k_in 30 --k_out 5 --width 32 --layers 6` |
 | Mesh generalization | `python AMOR/mesh_generalization/run_mesh_generalization.py` |
 | Geo-FNO airfoil / elasticity | `python AMOR/scripts/train_geofno.py --dataset {airfoil,elasticity} --seed 0 --data-dir /path/to/parent` |
 
 ### Geo-FNO benchmarks
 
-Geo-FNO airfoil and elasticity are trained by `AMOR/scripts/train_geofno.py`. The protocol is the published 1000/200 split, relative L2, batch size 20, 500 epochs, the final epoch, width `floor(k_out/2)`, 6 blocks (airfoil) and 4 blocks (elasticity). `--data-dir` is the directory that contains `Airfoil_dataset/` and `Elasticity_dataset/`. If omitted, the script uses `AMOR_DATA_DIR`, then `<repo>/AMOR/data`. That fallback is not `AMOR_DATA_ROOT`. `--out-dir` defaults to `experiments_out/geofno`. `make_geofno_figures.py` reads that output directory.
+Geo-FNO airfoil and elasticity are trained by `AMOR/scripts/train_geofno.py`. The protocol is the published 1000/200 split, relative L2, batch size 20, 500 epochs, the final epoch, width `floor(k_out/2)`, 6 blocks (airfoil) and 4 blocks (elasticity). `--data-dir` is the directory that contains `Airfoil_dataset/` and `Elasticity_dataset/`. If omitted, the script uses `AMOR_DATA_DIR`, then `<repo>/AMOR/data`. That fallback is not `AMOR_DATA_ROOT`. `--out-dir` defaults to `experiments_out/geofno`.
 
 ### Batch sizes
 
@@ -184,7 +188,7 @@ Training batch sizes used in the reported runs:
 | Aircraft rib, bcfield / mixed | 8 |
 | Geo-FNO airfoil / elasticity | 20 |
 
-`train_kolmogorov.py` stores the published per-Reynolds width, depth, and PCA SVD solver in `RE_DEFAULTS`. All trainers keep `use_coordinates=False` and `use_batch_norm=False`. Rib tip defaults enable FiLM; pass `--no_film_conditioning` only if you intentionally disable it.
+`train_kolmogorov.py` stores the published per-Reynolds width, depth, and mode counts in `RE_DEFAULTS`; the PCA basis uses the randomized SVD solver. All trainers keep `use_coordinates=False` and `use_batch_norm=False`. Rib tip defaults enable FiLM; `--no_film_conditioning` disables it.
 
 The aircraft-rib mesh and load cases are a numerical test of AMOR on an irregular 3D geometry. They are inspired by published rib tests, not a mesh of any one experiment, and they are not a digital twin of a laboratory setup. Geometric and loading details are only as specific as that test requires. See `AMOR/data/aircraft_rib/README.md`.
 
@@ -209,6 +213,9 @@ python AMOR/data/generate_helmholtz.py --preset standard      # sigma=0.4, rho=0
 
 # 3D elastostatics
 python AMOR/data/3D_elastostatics.py --help
+# Datasets that store X transposed relative to the FEM solve (including the
+# Zenodo elastostatics arrays) pair Y[s] with the modulus X[s].transpose(2, 1, 0);
+# see AMOR/data/elastostatics3d.py.
 
 # Aircraft rib: see AMOR/data/aircraft_rib/README.md
 ```
@@ -221,7 +228,7 @@ One class: `from AMOR.models.amor import AMOR`.
 2. Fit a reducer on the **train** split only:
    - grids 2D: `PCAReducerMultiChannel`
    - grids 3D: `PCAReducerVolume`
-   - FEM mesh with lumped mass: `PCAReducerMultiChannelMass` (pass `mass_nodes`)
+   - FEM mesh: `PCAReducerMultiChannelMass` with the consistent P1 mass (pass `nodes` and `elements`, or `mass_matrix`)
 3. Build the model. Dimension, channel counts, and mode counts follow `rb`:
 
 ```python
@@ -252,7 +259,7 @@ pred = model(torch.from_numpy(x[:8]))
 assert pred.shape == (8, 1, 32, 32)
 ```
 
-For a mass-weighted mesh problem, fit `PCAReducerMultiChannelMass` and call `AMOR(..., mass=True)` (or rely on the reducer: mass is inferred when `rb` exposes `encoder_mass_diag`). For FiLM, pass `use_film_conditioning=True` and `model(x, film_cond)`.
+For a mass-weighted mesh problem, fit `PCAReducerMultiChannelMass` and call `AMOR(..., mass=True)` (or rely on the reducer: mass is inferred when `rb` exposes `mass_matrix`). Learned bases on a mesh are M-orthonormalized by Cholesky QR in float64 in every training forward pass; in eval mode the orthonormal rows are computed once and reused (`AMOR/models/bases/learnable.py`). For FiLM, pass `use_film_conditioning=True` and `model(x, film_cond)`.
 
 Training schedules in the structured-grid scripts are AdamW $2\cdot10^{-3}$, weight decay $10^{-4}$, grad clip $3$, cosine annealing, relative $L^1$. The Geo-FNO script uses the same optimizer settings and relative $L^2$. Reusable loops: `AMOR/training/loop2d.py` (field-to-field 2D and Geo-FNO), `loop3d.py` (3D), `loop_timestep.py` (Euler step).
 

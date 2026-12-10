@@ -9,7 +9,8 @@ Protocol:
   AdamW (lr 2e-3, wd 1e-4), cosine annealing, HP["epochs"] epochs (500 in this file), grad-clip 3.0, relative L2 training loss on the
   physical (denormalised) fields, as in Geo-FNO. No validation set / early stopping: the final model is evaluated.
 Errors: mean per-sample relative L1 / L2 of the physical fields on the 200 test samples, in percent.
-Seeds vary the model initialisation and the batch order (the split is the published one).
+The split is the published one; batch order (``AMOR.data.splits.DATA_SEED``) and the PCA RNG are fixed, and the
+seed sets the model initialisation. Timings follow ``AMOR.training.protocol_timing``.
 
     python AMOR/scripts/train_geofno.py --dataset airfoil --seed 0 --data-dir /path/to/parent
     python AMOR/scripts/train_geofno.py --smoke
@@ -41,7 +42,9 @@ from torch.utils.data import DataLoader, TensorDataset
 from AMOR.data import geofno as gdata
 from AMOR.models.amor import AMOR
 from AMOR.models.PCAReducer import PCAReducerMultiChannelMass
+from AMOR.data.splits import DATA_SEED, shuffle_generator
 from AMOR.training.loop2d import train_model
+from AMOR.training.protocol_timing import time_inference, timing_record
 
 # --data-dir overrides this. AMOR_DATA_DIR is the env override. The fallback is
 # <repo>/AMOR/data, which is not AMOR_DATA_ROOT.
@@ -144,7 +147,7 @@ def run(dataset: str, seed: int, hp: dict, data_dir: Path, out_dir: Path, device
     print(f"node mass: sum {mass.sum():.4f}, min {mass.min():.3e}, max {mass.max():.3e}", flush=True)
     set_all_seeds(seed)
     K = min(hp["max_pca_modes"], len(Xtr_n) - 1)
-    rb = PCAReducerMultiChannelMass(random_state=seed).fit(
+    rb = PCAReducerMultiChannelMass(random_state=DATA_SEED).fit(
         Xtr_n, Ytr_n, k_in=K, k_out=K, mass_matrix=sp.diags(mass, format="csr"))
     k_in, k_out = rb.k_from_cutoff(j_in=hp["variance_cutoff"], j_out=hp["variance_cutoff"])
     if max(k_in, k_out) >= K:
@@ -157,13 +160,17 @@ def run(dataset: str, seed: int, hp: dict, data_dir: Path, out_dir: Path, device
                  init_scale=hp["init_scale"], use_skip_connections=True, use_batch_norm=False,
                  use_coordinates=False, use_factorized_weights=True)
     n_params = sum(p.numel() for p in model.parameters())
-    g = torch.Generator().manual_seed(seed)  # batch order
     loader = DataLoader(TensorDataset(torch.from_numpy(Xtr_n), torch.from_numpy(Ytr_n)),
-                        batch_size=hp["batch_size"], shuffle=True, generator=g, num_workers=0)
+                        batch_size=hp["batch_size"], shuffle=True, generator=shuffle_generator(), num_workers=0)
     print(f"[AMOR] {n_params:,} parameters, training {hp['epochs']} epochs", flush=True)
     t0 = time.time()
-    train_model(model, loader, None, device, hp, loss_fn=make_rel_l2_loss(float(ym.reshape(-1)[0]), float(ys.reshape(-1)[0])))
+    _, _, epoch_times = train_model(
+        model, loader, None, device, hp,
+        loss_fn=make_rel_l2_loss(float(ym.reshape(-1)[0]), float(ys.reshape(-1)[0])),
+    )
     train_time = time.time() - t0
+    test_loader = DataLoader(TensorDataset(torch.from_numpy(Xte_n)), batch_size=hp["batch_size"], shuffle=False)
+    timing = timing_record(epoch_times, time_inference(model, test_loader, device))
 
     model = model.cpu()
     ckpt_dir = out_dir / "checkpoints"
@@ -181,7 +188,8 @@ def run(dataset: str, seed: int, hp: dict, data_dir: Path, out_dir: Path, device
         "dataset": dataset, "seed": seed, **err,
         "model": {"k_in": int(k_in), "k_out": int(k_out), "width": int(width), "layers": int(layers),
                   "num_params": int(n_params), "factorized": True, "mass": "lumped node mass (mean training mesh)"},
-        "training": {"train_time_s": train_time, "device": str(device), "n_train": int(len(Xtr)), "n_test": int(len(Xte))},
+        "training": {"train_time_s": train_time, "device": str(device), "n_train": int(len(Xtr)), "n_test": int(len(Xte)),
+                     **timing},
         "config": {k: v for k, v in hp.items()},
         "env": {"git": git_info(), "torch": torch.__version__, "numpy": np.__version__, "scipy": scipy.__version__,
                 "sklearn": sklearn.__version__, "python": platform.python_version(),

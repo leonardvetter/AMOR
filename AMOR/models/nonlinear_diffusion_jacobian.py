@@ -124,30 +124,34 @@ def collect_dis_probes(
     scale: float = 1.0,
     prior_cov=None,
     x_std_flat: np.ndarray | None = None,
+    y_std_flat: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Probe rows of the normalized Jacobian J̃ = D_u^{-1} J D_x at one state.
+
+    With x̃ = (x − μ_x)/σ_x, ũ = (u − μ_u)/σ_u, D_x = diag(σ_x), D_u = diag(σ_u)
+    (flat per-DoF vectors ``x_std_flat``, ``y_std_flat``; None = 1):
+      input:  a = C^{1/2} J̃ᵀ g = C^{1/2} D_x Jᵀ (g / σ_u),  g ~ N(0, I) on ũ,
+      output: b = J̃ z = J (σ_x ⊙ z) / σ_u,  z = C^{1/2} ξ (or z = ξ without C),
+    ξ ~ N(0, I) on x̃. C is the covariance of x̃; J acts in physical coordinates.
+    """
     jac.set_state(f, m)
     a_list, b_list = [], []
-    x_std = None if x_std_flat is None else np.asarray(x_std_flat, dtype=np.float64).reshape(-1)
+    d = jac.d
+    x_std = np.ones(2 * d) if x_std_flat is None else np.asarray(x_std_flat, dtype=np.float64).reshape(-1)
+    y_std = np.ones(d) if y_std_flat is None else np.asarray(y_std_flat, dtype=np.float64).reshape(-1)
     for _ in range(n_probes):
-        g = rng.standard_normal(jac.d)
-        gf, gm = jac.Jtw(g)
-        a = np.concatenate([gf, gm])
-        if x_std is not None:
-            a = a * x_std  # physical J^T → z-score adjoint
+        g = rng.standard_normal(d)
+        gf, gm = jac.Jtw(g / y_std)
+        a = np.concatenate([gf, gm]) * x_std
         if prior_cov is not None:
             a = prior_cov.apply_sqrt(a)
         a_list.append(a * scale)
-        # Output snapshots are J z with z = C^{1/2} ξ, ξ ~ N(0, I), using the
-        # same low-rank prior as the input. C is the covariance of z-scored
-        # (f, m); J acts in physical coordinates.
-        d = jac.d
         if prior_cov is not None:
             z = prior_cov.apply_sqrt(rng.standard_normal(prior_cov.dim))
-            if x_std is not None:
-                z = z * x_std
         else:
             z = rng.standard_normal(2 * d)
-        b_list.append(jac.Jv(z[:d], z[d:]) * scale)
+        z = z * x_std
+        b_list.append(jac.Jv(z[:d], z[d:]) / y_std * scale)
     return np.stack(a_list, 0), np.stack(b_list, 0)
 
 
@@ -164,12 +168,15 @@ def fit_dis_rows_from_data(
     memmap_dir: str | None = None,
     prior_cov=None,
     x_std_flat: np.ndarray | None = None,
+    y_std_flat: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """n_states<=0 → every sample in f_samples (no subsample).
 
-    If prior_cov given: input adjoints are whitened by C^{1/2}; output probes are
-    J z with z = C^{1/2} ξ (ξ standard normal in the same coordinates).
-    SVD → rows_in = ψ (Euclidean-orthonormal in whitened space).
+    Probes act with the normalized Jacobian J̃ = D_u^{-1} J D_x (see
+    ``collect_dis_probes``). If prior_cov given: input adjoints are whitened by
+    C^{1/2}; output probes are J̃ z with z = C^{1/2} ξ in the same normalized
+    coordinates. SVD → rows_in = ψ (Euclidean-orthonormal in whitened space),
+    rows_out in normalized output coordinates.
 
     Callers convert to the dual-encoder form Φ = C^{1/2} ψ, E = Φᵀ C^{-1}
     (Zahm option 2) and AMOR encodes with E without runtime whitening.
@@ -204,6 +211,7 @@ def fit_dis_rows_from_data(
                 scale=scale,
                 prior_cov=prior_cov,
                 x_std_flat=x_std_flat,
+                y_std_flat=y_std_flat,
             )
             for r in range(n_probes):
                 stack_in.append(a[r])
@@ -215,5 +223,5 @@ def fit_dis_rows_from_data(
     finally:
         stack_in.close(delete=True)
         stack_out.close(delete=True)
-    # Keep ψ (whitened Euclidean); runtime whitens x via C^{-1/2}.
+    # rows_w = ψ (Euclidean-orthonormal in C^{1/2}-whitened coordinates when prior_cov is given).
     return rows_w, ev_in, rows_out, ev_out

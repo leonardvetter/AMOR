@@ -1054,7 +1054,6 @@ def run_convergence(
     calibrate_mesh_substring: str = "rib_h3.0",
     target_tip_defl_pct_min: float = 0.1,
     target_tip_defl_pct_max: float = 0.1,
-    slice_y_value: Optional[float] = None,
     use_gp_material: bool = False,
     gp_mean_E: float = 70e3,
     gp_std_m: float = 0.4,
@@ -1320,7 +1319,7 @@ if __name__ == "__main__":
         default=None,
         help="Directory containing *_arrays.npz; all matches are run, sorted by n_nodes",
     )
-    p.add_argument("--output-dir", type=str, default="figures")
+    p.add_argument("--output-dir", type=str, default="mesh_convergence")
     p.add_argument("--max-ram", type=float, default=None,
                    help="Max RAM in GB for solver (default: 70%% of available)")
     p.add_argument(
@@ -1359,8 +1358,6 @@ if __name__ == "__main__":
                    help="Lower target of tip deflection in percent of rib length.")
     p.add_argument("--target-tip-defl-pct-max", type=float, default=0.1,
                    help="Upper target of tip deflection in percent of rib length.")
-    p.add_argument("--slice-y-value", type=float, default=None,
-                   help="Fixed y value for XZ slice plot. Default: median y on finest solved mesh.")
     p.add_argument("--use-gp-material", action="store_true",
                    help="Spatial E(x): sample m, then E=clip(exp(m)+1,[gp-e-min,gp-e-max]) (see _sample_gp_field).")
     p.add_argument("--gp-mean-E", type=float, default=70e3,
@@ -1412,7 +1409,6 @@ if __name__ == "__main__":
         calibrate_mesh_substring=args.calibrate_mesh_substring,
         target_tip_defl_pct_min=args.target_tip_defl_pct_min,
         target_tip_defl_pct_max=args.target_tip_defl_pct_max,
-        slice_y_value=args.slice_y_value,
         use_gp_material=args.use_gp_material,
         gp_mean_E=args.gp_mean_E,
         gp_std_m=args.gp_std_m,

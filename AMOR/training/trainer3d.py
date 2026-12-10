@@ -13,14 +13,13 @@ from AMOR.paths import expand  # noqa: E402
 import json
 import os
 import sys
-import time
 
 import numpy as np
 import torch
 
 PKG_ROOT = os.path.dirname(os.path.abspath(os.path.dirname(__file__)))
 
-from AMOR.models.FNO3d_neuralop import FNO3d
+from AMOR.models.FNO_neuralop import FNO3d
 from AMOR.models.amor import AMOR
 from AMOR.models.PCAReducerVolume import PCAReducerVolume
 
@@ -139,36 +138,6 @@ def summarize_epoch_times(epoch_log_path: str) -> dict:
         if "best_epoch" in training_end:
             out["best_epoch_from_log"] = int(training_end["best_epoch"])
     return out
-
-
-def benchmark_inference(model, loader, device, y_mean, y_std, n_warmup: int = 5) -> dict:
-    model.eval()
-    seen = 0
-    with torch.no_grad():
-        for xb, yb in loader:
-            xb = xb.to(device)
-            for _ in range(n_warmup):
-                model(xb)
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            break
-        total_s = 0.0
-        n = 0
-        for xb, yb in loader:
-            xb = xb.to(device)
-            t0 = time.perf_counter()
-            pred = model(xb)
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            total_s += time.perf_counter() - t0
-            relative_field_errors(pred, yb.to(device), y_mean, y_std)
-            n += xb.size(0)
-    s_per = total_s / max(n, 1)
-    return {
-        "inference_s_per_sample": s_per,
-        "inference_ms_per_sample": s_per * 1000.0,
-        "inference_n_samples": n,
-    }
 
 
 def load_state_dict_compat(model, ckpt_path: str, device) -> None:

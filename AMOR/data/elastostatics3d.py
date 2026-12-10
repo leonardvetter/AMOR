@@ -1,4 +1,11 @@
-"""3D elastostatics NPZ utilities (mmap-friendly, random IID split)."""
+"""3D elastostatics NPZ utilities (sequential split).
+
+In the Zenodo elastostatics arrays, ``X`` is the modulus field with its spatial
+axes transposed relative to the FEM solve: the displacement ``Y[s]`` is the
+exact solution for the modulus ``X[s].transpose(2, 1, 0)`` (axis order x, y, z).
+The input-output map of such a file is still a consistent operator-learning
+dataset.
+"""
 
 from __future__ import annotations
 
@@ -49,25 +56,26 @@ def open_elastostatics_mmap(npz_path: Path | str):
     return x_ch, y, meta
 
 
-def random_split(
+def sequential_split_3d(
     n_samples: int,
     train_frac: float = 0.7,
     val_frac: float = 0.2,
-    seed: int = 42,
 ) -> PDE3DSplit:
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n_samples)
-    n_train = int(train_frac * n_samples)
-    n_val = int(val_frac * n_samples)
-    train_idx = perm[:n_train]
-    val_idx = perm[n_train:n_train + n_val]
-    test_idx = perm[n_train + n_val:]
+    """``AMOR.data.splits.sequential_split`` as a ``PDE3DSplit``."""
+    from AMOR.data.splits import sequential_split
+
+    train_idx, val_idx, test_idx = sequential_split(n_samples, train_frac, val_frac)
     return PDE3DSplit(train_idx=train_idx, val_idx=val_idx, test_idx=test_idx)
 
 
-def _online_mean_std(arr_mmap: np.ndarray, indices: Sequence[int], channel_axis: int = 1):
+def _online_mean_std(arr_mmap: np.ndarray, indices: Sequence[int]):
+    """Per-channel mean/std over train samples; samples are (C, *spatial).
+
+    Returns arrays of shape (1, C, 1, ..., 1) for broadcasting against batches
+    and against single samples with a leading axis.
+    """
     sample0 = np.asarray(arr_mmap[indices[0]])
-    c = sample0.shape[channel_axis]
+    c = sample0.shape[0]
     mean = np.zeros(c, dtype=np.float64)
     m2 = np.zeros(c, dtype=np.float64)
     count = 0
@@ -88,8 +96,8 @@ def _online_mean_std(arr_mmap: np.ndarray, indices: Sequence[int], channel_axis:
         m2 = m2 + batch_var * batch_count + (delta ** 2) * (count * batch_count / total)
         count = total
     std = np.sqrt(m2 / max(count, 1))
-    shape = [1] * sample0.ndim
-    shape[channel_axis] = c
+    shape = [1] * (sample0.ndim + 1)
+    shape[1] = c
     return mean.reshape(shape).astype(np.float32), std.reshape(shape).astype(np.float32)
 
 
@@ -116,9 +124,9 @@ class PDE3DDataset(Dataset):
         import torch
 
         idx = int(self.indices[i])
-        x = (np.asarray(self.x_mmap[idx], dtype=np.float32) - self.x_mean) / (self.x_std + 1e-8)
-        y = (np.asarray(self.y_mmap[idx], dtype=np.float32) - self.y_mean) / (self.y_std + 1e-8)
-        return torch.from_numpy(x), torch.from_numpy(y)
+        x = (np.asarray(self.x_mmap[idx], dtype=np.float32)[np.newaxis] - self.x_mean) / (self.x_std + 1e-8)
+        y = (np.asarray(self.y_mmap[idx], dtype=np.float32)[np.newaxis] - self.y_mean) / (self.y_std + 1e-8)
+        return torch.from_numpy(x[0]), torch.from_numpy(y[0])
 
 
 def make_dataloaders(x_mmap, y_mmap, split, norm, batch_size, num_workers=0, generator=None):

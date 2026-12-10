@@ -3,11 +3,11 @@
 AMOR on Kolmogorov Re40 with alternative spatial bases.
 
 Same data split, normalization, Euler residual, optimizer, and hyperparameters as
-train_amor_kolmogorov_Re40.py. By default:
+``train_kolmogorov.py --re 40``. By default:
   - input basis: snapshots u(t)
   - output basis: increments Δu = u(t+1) - u(t)
-Use --no-output_on_increment to fit the output basis on next states u(t+1)
-(matching the main-table AMOR PCA protocol).
+The default output basis matches ``train_kolmogorov.py``. Use
+--no-output_on_increment to fit the output basis on next states u(t+1).
 """
 
 import argparse
@@ -36,6 +36,7 @@ from AMOR.training.loop_timestep import (  # noqa: E402
     compute_rel_metrics_normalized,
     train_model,
 )
+from AMOR.training.protocol_timing import time_inference, timing_record  # noqa: E402
 
 from AMOR.models.PCAReducer import (  # noqa: E402
     BASIS_TYPES,
@@ -47,7 +48,7 @@ from AMOR.models.PCAReducer import (  # noqa: E402
     kolmogorov_train_trajectory_indices,
 )
 
-LEARNED_BASIS_TYPES = ("learned_qr", "learned_cayley", "learned_householder")
+LEARNED_BASIS_TYPES = ("learned_qr", "learned_cayley")
 ALL_BASIS_TYPES = tuple(BASIS_TYPES) + LEARNED_BASIS_TYPES
 
 
@@ -57,23 +58,6 @@ def _is_learned(basis_type: str) -> bool:
 
 def _learnable_param(basis_type: str) -> str:
     return basis_type.replace("learned_", "")
-
-
-@torch.no_grad()
-def _infer_ms(model, loader, device) -> float:
-    model.eval()
-    xb = next(iter(loader))[0].to(device)
-    bs = xb.size(0)
-    for _ in range(2):
-        model(xb)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.time()
-    for _ in range(5):
-        model(xb)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    return (time.time() - t0) / (5 * bs) * 1000.0
 
 
 def _normalize_basis_type(basis_type: str) -> str:
@@ -184,8 +168,8 @@ def main():
         default="pca",
         choices=ALL_BASIS_TYPES + ("pca_increment",),
     )
-    parser.add_argument("--random_state", type=int, default=42)
-    parser.add_argument("--seed", type=int, default=42, help="Pair-shuffle split and torch seed")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="weight initialization (and random init of learned bases); the split is fixed")
     parser.add_argument(
         "--laplacian_periodic",
         action=argparse.BooleanOptionalAction,
@@ -216,7 +200,7 @@ def main():
     os.makedirs(args.checkpoint_dir, exist_ok=True)
 
     label = args.tag or args.basis_type
-    metrics_path = os.path.join(args.checkpoint_dir, f"amor_Re40_{label}_metrics.json")
+    metrics_path = os.path.join(args.checkpoint_dir, f"amor_Re40_{label}_s{args.seed}_metrics.json")
     if args.skip_if_exists and os.path.isfile(metrics_path):
         print(f"Skip: {metrics_path} exists")
         return
@@ -238,16 +222,16 @@ def main():
         Y_train,
         xy_mean,
         xy_std,
-    ) = load_kolmogorov_dataset(args.data_path, return_norm_stats=True, seed=args.seed)
+    ) = load_kolmogorov_dataset(args.data_path, return_norm_stats=True)
 
     from torch.utils.data import DataLoader, TensorDataset
-    from AMOR.data.splits import apply_weight_seed, shuffle_generator
+    from AMOR.data.splits import DATA_SEED, apply_weight_seed, shuffle_generator
 
     train_loader = DataLoader(
         TensorDataset(X_train_t, Y_train_t),
         batch_size=args.batch_size,
         shuffle=True,
-        generator=shuffle_generator(args.seed),
+        generator=shuffle_generator(),
     )
     val_loader = DataLoader(
         TensorDataset(X_val_t, Y_val_t), batch_size=args.batch_size, shuffle=False
@@ -266,7 +250,7 @@ def main():
     if args.basis_type == "dmd_hybrid" and dmd_rank is None:
         dmd_rank = args.k_out
     learned = _is_learned(args.basis_type)
-    basis_seed = args.seed
+    basis_seed = args.seed if learned else DATA_SEED
     rb = _fit_basis(
         args.basis_type,
         X_train,
@@ -327,14 +311,14 @@ def main():
         {"entry": os.environ.get("AMOR_PROTOCOL_ENTRY", f"kolm_AMOR_{args.basis_type}"),
          "dataset": args.data_path, "model": "AMOR", "basis": args.basis_type,
          "params": params, "precision": "fp32",
-         "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "1")},
+         "block_checkpoint": os.environ.get("AMOR_BLOCK_CHECKPOINT", "0")},
     ):
         return
 
     t0 = time.time()
     learned = _is_learned(args.basis_type)
     es_patience = args.early_stopping_patience
-    _, _, best_val_rel_l1, training_time, best_epoch, epochs_ran = train_model(
+    _, _, best_val_rel_l1, training_time, best_epoch, epochs_ran, epoch_times = train_model(
         model,
         train_loader,
         val_loader,
@@ -350,13 +334,16 @@ def main():
     train_rel_l1, train_rel_l2 = compute_rel_metrics_normalized(model, train_loader, device, dt=args.dt)
     val_rel_l1, val_rel_l2 = compute_rel_metrics_normalized(model, val_loader, device, dt=args.dt)
     test_rel_l1, test_rel_l2 = compute_rel_metrics(model, test_loader, device, xy_mean, xy_std, dt=args.dt)
-    infer_ms = _infer_ms(model, test_loader, device)
+    timing = timing_record(
+        epoch_times,
+        time_inference(model, test_loader, device, forward=lambda m, b: b[0] + args.dt * m(b[0])),
+    )
 
     print(f"Train rel_l1_normalized: {train_rel_l1:.6f}, Train rel_l2: {train_rel_l2:.6f}")
     print(f"Val rel_l1_normalized: {val_rel_l1:.6f}, Val rel_l2: {val_rel_l2:.6f}")
     print(f"Test rel_l1: {test_rel_l1:.6f}, Test rel_l2: {test_rel_l2:.6f}")
 
-    ckpt_path = os.path.join(args.checkpoint_dir, f"amor_Re40_{label}_best.pt")
+    ckpt_path = os.path.join(args.checkpoint_dir, f"amor_Re40_{label}_s{args.seed}_best.pt")
     torch.save(
         {
             "model_state_dict": model.state_dict(),
@@ -377,6 +364,7 @@ def main():
             "width": args.width,
             "layers": args.layers,
             "wall_time_sec": training_time,
+            "seed": args.seed,
         },
         ckpt_path,
     )
@@ -402,8 +390,9 @@ def main():
         "val_rel_l2_normalized": val_rel_l2,
         "test_rel_l1": test_rel_l1,
         "test_rel_l2": test_rel_l2,
+        "seed": args.seed,
         "training_time_sec": training_time,
-        "inference_ms_per_sample": infer_ms,
+        **timing,
         "total_wall_sec": time.time() - t0,
     }
     with open(metrics_path, "w", encoding="utf-8") as f:

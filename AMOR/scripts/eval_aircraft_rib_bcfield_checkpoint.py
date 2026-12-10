@@ -110,7 +110,7 @@ def main() -> None:
     p.add_argument("--pca_npz", type=str, required=True)
     p.add_argument("--out_json", type=str, required=True)
     p.add_argument("--batch_size", type=int, default=8)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--split_seed", type=int, default=42)
     p.add_argument("--train_frac", type=float, default=0.7)
     p.add_argument("--val_frac", type=float, default=0.2)
     p.add_argument("--device", type=str, default="cuda")
@@ -127,10 +127,11 @@ def main() -> None:
     del d
 
     rb, stats, film_norm, pca_meta = PCAReducerMultiChannel.load_training_bundle(args.pca_npz)
-    if pca_meta["seed"] != args.seed or pca_meta["train_frac"] != args.train_frac or pca_meta["val_frac"] != args.val_frac:
+    split_seed = int(ckpt.get("split_seed", args.split_seed))
+    if pca_meta["seed"] != split_seed or pca_meta["train_frac"] != args.train_frac or pca_meta["val_frac"] != args.val_frac:
         raise ValueError("PCA bundle split meta != eval args")
 
-    tr_idx, va_idx, te_idx = split_indices(n_use, args.seed, args.train_frac, args.val_frac)
+    tr_idx, va_idx, te_idx = split_indices(n_use, split_seed, args.train_frac, args.val_frac)
     xn, yn, stats_re = normalize_per_channel(x, y, tr_idx)
     del x, y
     for key in ("x_mu", "x_std", "y_mu", "y_std"):
@@ -144,13 +145,15 @@ def main() -> None:
     k_in = int(ckpt.get("k_in", 15))
     k_out = int(ckpt.get("k_out", 2))
     width = int(ckpt.get("width", 24))
-    layers = int(ckpt.get("layers", 4))
+    layers = int(ckpt.get("layers", 5))
+    fact = {"auto": "auto", "true": True, "false": False}[str(ckpt.get("use_factorized_weights", "auto"))]
     model = AMOR(
         width=width,
         rb=rb,
         k_in=k_in,
         k_out=k_out,
         layers=layers,
+        use_factorized_weights=fact,
         use_batch_norm=bool(ckpt.get("use_batch_norm", False)),
         use_film_conditioning=True,
         film_in_dim=2,
@@ -183,8 +186,11 @@ def main() -> None:
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
 
-    # Patch training summary sidecar with all case metrics if present.
-    summary_path = os.path.join(os.path.dirname(os.path.abspath(args.checkpoint)), "amor_aircraft_rib_bcfield_summary.json")
+    # Patch the training summary written next to the checkpoint with all case metrics.
+    ckpt_abs = os.path.abspath(args.checkpoint)
+    summary_path = (
+        ckpt_abs[: -len("_best.pt")] + "_summary.json" if ckpt_abs.endswith("_best.pt") else ""
+    )
     if os.path.isfile(summary_path):
         with open(summary_path, "r", encoding="utf-8") as f:
             summary = json.load(f)

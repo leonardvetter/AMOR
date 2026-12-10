@@ -80,3 +80,39 @@ def apply_mass(M: sp.spmatrix, x: np.ndarray) -> np.ndarray:
     if x.ndim == 2:
         return (M @ x.T).T
     raise ValueError(f"expected 1d/2d, got {x.shape}")
+
+
+class TorchSparseMass:
+    """Torch sparse COO copies of a SPD scipy mass matrix for differentiable products.
+
+    Copies are built on first use for each (leading size d, device, dtype) and
+    cached; ``rows_times_mass(x, d)`` returns ``x M[:d, :d]`` for ``x`` of shape
+    (B, d) with autograd through ``x``.
+    """
+
+    def __init__(self, M: sp.spmatrix):
+        self.M = M.tocsr()
+        self._cache: dict = {}
+
+    @property
+    def shape(self):
+        return self.M.shape
+
+    def tensor(self, d: int, device, dtype):
+        import torch
+
+        key = (int(d), str(device), dtype)
+        if key not in self._cache:
+            Md = self.M if self.M.shape == (d, d) else self.M[:d, :d]
+            Md = Md.tocoo()
+            idx = torch.from_numpy(np.vstack([Md.row, Md.col]).astype(np.int64))
+            val = torch.from_numpy(np.asarray(Md.data, dtype=np.float64)).to(dtype)
+            self._cache[key] = torch.sparse_coo_tensor(idx, val, Md.shape).coalesce().to(device)
+        return self._cache[key]
+
+    def rows_times_mass(self, x, d: int):
+        """x M for x (B, d); M is symmetric, so x M = (M xᵀ)ᵀ."""
+        import torch
+
+        Mt = self.tensor(d, x.device, x.dtype)
+        return torch.sparse.mm(Mt, x.T).T

@@ -6,11 +6,15 @@ Fair mode pairing:
   rel-L2 on train E and u. Match smallest PCA ranks k_in / k_out with
   mean rel-L2 <= that Fourier floor (Gram PCA on train split).
 
-Sweeps (shared else: layers=4, AdamW 2e-3, wd 1e-4, L1, batch=1, fp32):
-  1) modes: fixed width, FNO m vs AMOR (k_in(m), k_out(m))
-  2) width/channels: fixed m (and matched k), vary width
+Sweeps (shared else: layers=4, AdamW 2e-3, wd 1e-4, relative L1, batch=1,
+fp32, eager, no block checkpointing):
+  1) modes: fixed width 24, FNO m vs AMOR (k_in(m), k_out(m)), m = 4..48
+  2) width/channels: fixed m in {12, 24} (and matched k), vary width 12..64
 
-Reports train_step_ms, est_epoch_s = step_ms * n_train / 1000, infer_ms.
+Reports train_step_ms (median over timed steps), est_epoch_s = step_ms *
+n_train / 1000, and infer_ms (median of ``protocol_timing.N_TIMED`` forward
+passes after ``protocol_timing.N_WARMUP`` warm-up passes, batch size 1).
+The train split is ``AMOR.data.splits.sequential_split`` (700 of 1000 samples).
 AMOR bases for timing are synthetic with matched (k_in,k_out) shapes
 (GPU cost = real truncated bases).
 """
@@ -36,9 +40,11 @@ PKG_ROOT = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, os.path.join(PKG_ROOT, "models"))
 
 from AMOR.models.amor import AMOR  # noqa: E402
-from AMOR.models.FNO3d_neuralop import FNO3d  # noqa: E402
+from AMOR.models.FNO_neuralop import FNO3d  # noqa: E402
 from AMOR.models.PCAReducerVolume import PCAReducerVolume  # noqa: E402
-from AMOR.data.elastostatics3d import open_elastostatics_mmap, random_split  # noqa: E402
+from AMOR.data.elastostatics3d import open_elastostatics_mmap, sequential_split_3d  # noqa: E402
+from AMOR.training.loop3d import relative_l1_loss  # noqa: E402
+from AMOR.training.protocol_timing import N_TIMED, N_WARMUP  # noqa: E402
 
 from AMOR.paths import expand
 
@@ -51,8 +57,7 @@ WEIGHT_DECAY = 1e-4
 SEED = 42
 FS = 18
 
-# Dense grids for smoother scaling curves (publication figures).
-DEFAULT_MODES = [4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32]
+DEFAULT_MODES = [4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48]
 DEFAULT_WIDTHS = [12, 16, 20, 24, 28, 32, 40, 48, 56, 64]
 MODES_SWEEP_WIDTH = 24
 WIDTH_SWEEP_MODES = (12, 24)
@@ -310,7 +315,7 @@ def time_train_step(model, x, y, n_iter=10, n_warmup=4):
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     for _ in range(n_warmup):
         opt.zero_grad(set_to_none=True)
-        loss = torch.mean(torch.abs(model(x) - y))
+        loss = relative_l1_loss(model(x), y)
         loss.backward()
         opt.step()
     cuda_sync()
@@ -320,7 +325,7 @@ def time_train_step(model, x, y, n_iter=10, n_warmup=4):
         s = torch.cuda.Event(enable_timing=True)
         e = torch.cuda.Event(enable_timing=True)
         s.record()
-        loss = torch.mean(torch.abs(model(x) - y))
+        loss = relative_l1_loss(model(x), y)
         loss.backward()
         opt.step()
         e.record()
@@ -330,7 +335,7 @@ def time_train_step(model, x, y, n_iter=10, n_warmup=4):
 
 
 @torch.no_grad()
-def time_infer(model, x, n_iter=20, n_warmup=6):
+def time_infer(model, x, n_iter=N_TIMED, n_warmup=N_WARMUP):
     model.eval()
     for _ in range(n_warmup):
         model(x)
@@ -639,7 +644,7 @@ def run_timing(x_mmap, y_mmap, train_idx, match: dict, widths, modes_width, widt
             "layers": LAYERS,
             "lr": LR,
             "weight_decay": WEIGHT_DECAY,
-            "loss": "L1",
+            "loss": "relative L1",
             "batch_size": 1,
             "optimizer": "AdamW",
             "n_train": n_train,
@@ -685,7 +690,7 @@ def main():
     device = torch.device("cuda")
 
     x_mmap, y_mmap, meta = open_elastostatics_mmap(args.data_path)
-    split = random_split(x_mmap.shape[0], seed=seed)
+    split = sequential_split_3d(x_mmap.shape[0])
     train_idx = np.asarray(split.train_idx, dtype=np.int64)
     print(
         f"data={args.data_path} X{x_mmap.shape} Y{y_mmap.shape} "
