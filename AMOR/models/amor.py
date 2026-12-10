@@ -115,6 +115,10 @@ class ReducedBasisBlock(nn.Module):
             encoder_dim × decoder_dim > use_factorized_weights_auto_threshold.
         use_factorized_weights_auto_threshold: Threshold for auto mode
             (default 10000).
+        mode_coupling: 'dense' couples every encoder mode with every decoder
+            mode; 'diagonal' maps coefficient i to coefficient i only (one
+            width x width matrix per mode, as in FNO), which requires equal
+            encoder and decoder dimensions.
     
     Shape:
         - Input: (B, width, input_dim) where input_dim depends on encoder basis
@@ -138,9 +142,13 @@ class ReducedBasisBlock(nn.Module):
         shared_dec_basis: Optional[LearnableOrthonormalBasis] = None,
         shared_fixed_basis: Optional["SharedFixedPCABasis"] = None,
         mass: bool = False,
+        mode_coupling: str = "dense",
     ):
         super().__init__()
 
+        if mode_coupling not in ("dense", "diagonal"):
+            raise ValueError(f"mode_coupling must be 'dense' or 'diagonal', got {mode_coupling!r}")
+        self.mode_coupling = mode_coupling
         if rb.pca_in is None or rb.pca_out is None:
             raise ValueError("PCAReducer must be fitted before creating blocks")
         if rb.shape_ is None or rb.n_channels is None:
@@ -378,7 +386,21 @@ class ReducedBasisBlock(nn.Module):
             should_use_factorized = (self.encoder_dim * self.decoder_dim) > self.use_factorized_weights_auto_threshold
             self.use_factorized_weights = should_use_factorized
         
-        if not self.use_factorized_weights:
+        if self.mode_coupling == "diagonal":
+            if self.encoder_dim != self.decoder_dim:
+                raise ValueError(
+                    f"diagonal mode coupling needs encoder_dim == decoder_dim, got {self.encoder_dim}, {self.decoder_dim}"
+                )
+            if not self.use_factorized_weights:
+                self.weight = nn.Parameter(
+                    torch.randn(self.width, self.width, self.encoder_dim) * (1.0 / (self.width ** 2))
+                )
+            else:
+                self.width_weights = nn.Parameter(
+                    torch.randn(self.encoder_dim, self.width, self.width) * (1.0 / self.width)
+                )
+                self.mode_weight = nn.Parameter(torch.randn(self.width, self.encoder_dim) * (1.0 / self.width))
+        elif not self.use_factorized_weights:
             # Full 4D weight tensor: mixes width channels and PCA modes
             scale = 1.0 / (self.width ** 2)
             self.weight = nn.Parameter(
@@ -527,6 +549,11 @@ class ReducedBasisBlock(nn.Module):
         Returns:
             Transformed coefficients of shape (B, width, decoder_dim)
         """
+        if self.mode_coupling == "diagonal":
+            if not self.use_factorized_weights:
+                return torch.einsum("bwi,woi->boi", z, self.weight)
+            z_width = torch.einsum("bie,eio->boe", z, self.width_weights)
+            return z_width * self.mode_weight
         if not self.use_factorized_weights:
             # Full transformation: einsum contracts over input width and encoder dims
             return torch.einsum("bwi,woij->boj", z, self.weight)
@@ -660,8 +687,9 @@ class AMOR(nn.Module):
         k_in: Number of input PCA modes to retain
         k_out: Number of output PCA modes to retain
         layers: Total number of nonlocal blocks, including the input→output
-            transition. Requires ``layers >= 2``: block0 (input→input), block1
-            (transition), then ``layers - 2`` output→output residual blocks.
+            transition: block0 (input→input), block1 (transition), then
+            ``layers - 2`` output→output residual blocks; ``layers = 1`` builds
+            the transition block only.
             ``uniform_basis_blocks=True`` builds exactly ``layers`` blocks on the
             output basis and omits the transition.
         dropout: Dropout probability for regularization
@@ -672,6 +700,10 @@ class AMOR(nn.Module):
         add_constant_mode: If True, append constant basis vector to PCA modes
         use_factorized_weights: If True or 'auto', use factorized weight representation.
             If 'auto', automatically uses factorized when k_in × k_out > threshold
+        mode_coupling: 'dense' (all encoder-decoder mode pairs) or 'diagonal'
+            (coefficient i to coefficient i; requires k_in == k_out)
+        gated: If True, each block output is scaled by a learnable scalar gate
+            before the activation; if False, the gate is the identity
     
     Shape:
         - Input: (B, C_in, N, M) where C_in is number of input channels
@@ -717,6 +749,8 @@ class AMOR(nn.Module):
         use_film_conditioning: bool = False,
         film_hidden: int = 64,
         film_in_dim: int = 1,
+        mode_coupling: str = "dense",
+        gated: bool = True,
     ):
         super().__init__()
         
@@ -861,7 +895,13 @@ class AMOR(nn.Module):
             shared_dec_basis=shared_dec_basis,
             shared_fixed_basis=self.shared_fixed_basis,
             mass=self.mass,
+            mode_coupling=mode_coupling,
         )
+        self.mode_coupling = mode_coupling
+        self.gated = bool(gated)
+
+        def block_gate():
+            return ScalarGate(init=init_scale) if self.gated else nn.Identity()
 
         if uniform_basis_blocks:
             # All layers in one PCA side (pca_out): no input→output basis transition.
@@ -883,23 +923,27 @@ class AMOR(nn.Module):
                         **block_kw,
                     )
                 )
-                self.gates.append(ScalarGate(init=init_scale))
+                self.gates.append(block_gate())
         else:
-            if layers < 2:
+            if layers < 1:
                 raise ValueError(
-                    f"layers must be >= 2 (total nonlocal blocks including transition), got {layers}"
+                    f"layers must be >= 1 (total nonlocal blocks including transition), got {layers}"
                 )
-            # Block 0: Input basis -> Input basis
-            self.block0 = ReducedBasisBlock(
-                width=width,
-                rb=rb,
-                k_in=k_in,
-                k_out=k_in,
-                use_input_basis_for_encoder=True,
-                use_input_basis_for_decoder=True,
-                **block_kw,
-            )
-            self.gate0 = ScalarGate(init=init_scale)
+            # Block 0: Input basis -> Input basis (absent for layers == 1)
+            if layers >= 2:
+                self.block0 = ReducedBasisBlock(
+                    width=width,
+                    rb=rb,
+                    k_in=k_in,
+                    k_out=k_in,
+                    use_input_basis_for_encoder=True,
+                    use_input_basis_for_decoder=True,
+                    **block_kw,
+                )
+                self.gate0 = block_gate()
+            else:
+                self.block0 = None
+                self.gate0 = None
 
             # Block 1: Input basis -> Output basis (transition; counted in ``layers``)
             self.block1 = ReducedBasisBlock(
@@ -911,13 +955,13 @@ class AMOR(nn.Module):
                 use_input_basis_for_decoder=False,
                 **block_kw,
             )
-            self.gate1 = ScalarGate(init=init_scale)
+            self.gate1 = block_gate()
 
             # Subsequent blocks: Output basis -> Output basis
             self.blocks = nn.ModuleList()
             self.gates = nn.ModuleList()
 
-            for _ in range(layers - 2):
+            for _ in range(max(layers - 2, 0)):
                 self.blocks.append(
                     ReducedBasisBlock(
                         width=width,
@@ -929,7 +973,7 @@ class AMOR(nn.Module):
                         **block_kw,
                     )
                 )
-                self.gates.append(ScalarGate(init=init_scale))
+                self.gates.append(block_gate())
 
         # Global skip: Conv1d on flattened native grids; Conv2d only for legacy 2D+coords
         if self._native_grid_forward:
@@ -1127,11 +1171,12 @@ class AMOR(nn.Module):
                 else:
                     h = residual
         else:
-            h0 = self._run_block(self.block0, self.gate0, h, film_cond, recompute=True)
-            if self.use_skip_connections:
-                h = self._accum(h0, h)
-            else:
-                h = h0
+            if self.block0 is not None:
+                h0 = self._run_block(self.block0, self.gate0, h, film_cond, recompute=True)
+                if self.use_skip_connections:
+                    h = self._accum(h0, h)
+                else:
+                    h = h0
             h = self._run_block(self.block1, self.gate1, h, film_cond)
             for block, gate in zip(self.blocks, self.gates):
                 residual = self._run_block(block, gate, h, film_cond)
