@@ -35,7 +35,7 @@ from AMOR.models.PCAReducer import (  # noqa: E402
     fit_random_init_basis,
 )
 from AMOR.models.prior_cov import LowRankPriorCov  # noqa: E402
-from AMOR.training.loop2d import train_model  # noqa: E402
+from AMOR.training.loop2d import l1_loss, train_model  # noqa: E402
 from AMOR.training.protocol_timing import time_inference, timing_record  # noqa: E402
 
 LEARNED = ("learned_qr", "learned_cayley")
@@ -46,6 +46,13 @@ K_IN = K_OUT = 144
 WIDTH, LAYERS = 24, 4
 BATCH = 32
 
+
+def finite_l1_loss(pred, target):
+    """Relative L1 (``loop2d.l1_loss``); raises on a non-finite value."""
+    loss = l1_loss(pred, target)
+    if not torch.isfinite(loss):
+        raise RuntimeError("non-finite loss")
+    return loss
 
 def _npz_str(d, key: str, default: str = "") -> str:
     if key not in d.files:
@@ -273,7 +280,7 @@ def main():
         "max_grad_norm": args.max_grad_norm, "early_stopping_patience": args.early_stopping_patience,
         "early_stopping_min_delta": 0.0,
     }
-    best_val, be, epoch_times = train_model(model, tr, va, dev, hp)
+    best_val, be, epoch_times = train_model(model, tr, va, dev, hp, loss_fn=finite_l1_loss)
     be += 1
     ep_ran = len(epoch_times)
     tl1, tl2 = eval_phys(model, te, dev, Ym, Ys)

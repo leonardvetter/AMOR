@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Train AMOR, FNO, and PCANet on nonlinear diffusion datasets
-(nonlinear_fvar_{fvar}_flen_{flen}_mvar_{mvar}_mlen_{mlen}.npz).
+(Zenodo files nonlinear_fvar_{fvar}_flen_{flen}_mvar_{mvar}_mlen_{mlen}_big.npz,
+first num_samples = 10000 samples).
 
 Trains each model on each prior, then cross-eval on all three. Results saved
 incrementally per (dataset, model, seed); interrupt-safe resume.
@@ -66,9 +67,9 @@ HYPERPARAMETERS = {
 }
 
 DATASETS = {
-    'nonlinear_fvar_5_flen_0.2_mvar_1_mlen_0.3.npz': 'fvar_5_flen_0.2_mvar_1_mlen_0.3',
-    'nonlinear_fvar_2_flen_0.4_mvar_0.5_mlen_0.5.npz': 'fvar_2_flen_0.4_mvar_0.5_mlen_0.5',
-    'nonlinear_fvar_10_flen_0.1_mvar_2_mlen_0.15.npz': 'fvar_10_flen_0.1_mvar_2_mlen_0.15',
+    'nonlinear_fvar_5_flen_0.2_mvar_1_mlen_0.3_big.npz': 'fvar_5_flen_0.2_mvar_1_mlen_0.3',
+    'nonlinear_fvar_2.0_flen_0.4_mvar_0.5_mlen_0.5_big.npz': 'fvar_2_flen_0.4_mvar_0.5_mlen_0.5',
+    'nonlinear_fvar_10.0_flen_0.1_mvar_2.0_mlen_0.15_big.npz': 'fvar_10_flen_0.1_mvar_2_mlen_0.15',
 }
 
 
@@ -172,7 +173,7 @@ def main():
     if args.data_path:
         data_dir = os.path.dirname(os.path.abspath(args.data_path))
         base = os.path.basename(args.data_path)
-        datasets = {base: os.path.splitext(base)[0]}
+        datasets = {base: DATASETS.get(base, os.path.splitext(base)[0])}
     else:
         datasets = DATASETS
 

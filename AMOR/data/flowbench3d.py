@@ -16,6 +16,7 @@ appears with 10 Reynolds numbers. ``geometry_split`` assigns whole geometries
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import sys
 import zipfile
@@ -64,7 +65,7 @@ def default_cache_dir(data_dir: Path | str) -> Path:
 def _extract_npz_member(npz_path: Path, out_path: Path, member: str = "data.npy") -> None:
     """Stream-decompress one ``.npy`` member of an ``.npz`` archive to ``out_path``."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
     with zipfile.ZipFile(npz_path) as zf, zf.open(member) as src, open(tmp, "wb") as dst:
         shutil.copyfileobj(src, dst, length=64 * 1024 * 1024)
     tmp.replace(out_path)
@@ -116,7 +117,10 @@ def geometry_ids(x_mmap: np.ndarray, cache_dir: Path | str | None = None) -> np.
         ids[i] = first_seen.setdefault(key, len(first_seen))
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(cache_path, ids)
+        tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+        with open(tmp, "wb") as fh:
+            np.save(fh, ids)
+        tmp.replace(cache_path)
     return ids
 
 

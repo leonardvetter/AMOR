@@ -13,4 +13,4 @@ meshio
 gmsh
 FiPy
 jax
-neuraloperator  # FNO baselines (2D and 3D)
+neuraloperator==2.0.0  # FNO baselines (2D and 3D); parameter counts depend on the version

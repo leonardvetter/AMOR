@@ -553,6 +553,7 @@ def _run_bcfield(args, device, eval_deadline_ts):
 
     tr_idx, va_idx, te_idx = split_indices(n_use, args.split_seed, args.train_frac, args.val_frac)
     xn, yn, stats_re = normalize_per_channel(x, y, tr_idx)
+    n_nodes, c_in, c_out = x.shape[2], x.shape[1], y.shape[1]
     del x, y
     mass_kind = "euclidean"
     if args.mass_pca:
@@ -587,10 +588,10 @@ def _run_bcfield(args, device, eval_deadline_ts):
                 f"PCA bundle split meta {pca_meta['seed']},{pca_meta['train_frac']},{pca_meta['val_frac']} "
                 f"!= train args {args.split_seed},{args.train_frac},{args.val_frac}"
             )
-        if rb.shape_[0] != x.shape[2] or rb.n_channels != x.shape[1] or rb.out_channels != y.shape[1]:
+        if rb.shape_[0] != n_nodes or rb.n_channels != c_in or rb.out_channels != c_out:
             raise ValueError(
                 f"PCA bundle shape/channels {rb.shape_},{rb.n_channels},{rb.out_channels} "
-                f"!= data {x.shape[2]},{x.shape[1]},{y.shape[1]}"
+                f"!= data {n_nodes},{c_in},{c_out}"
             )
         for key in ("x_mu", "x_std", "y_mu", "y_std"):
             if not np.allclose(stats[key], stats_re[key], rtol=1e-5, atol=1e-6):
@@ -683,8 +684,8 @@ def _run_bcfield(args, device, eval_deadline_ts):
         "data_path": args.data_path,
         "num_samples": int(n_use),
         "split": {"train": int(len(tr_idx)), "val": int(len(va_idx)), "test": int(len(te_idx))},
-        "in_channels": int(x.shape[1]),
-        "out_channels": int(y.shape[1]),
+        "in_channels": int(c_in),
+        "out_channels": int(c_out),
         "use_film_conditioning": True,
         "film_cond": ["nu", "load_case_id"],
         "use_coordinates": False,
