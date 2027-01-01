@@ -10,7 +10,7 @@ Code for the paper [*AMOR: Adaptive Modal Operator Refinement for Operator Learn
 There is **one** AMOR implementation: `AMOR.models.amor.AMOR`. Mass weighting, FiLM, coordinates, 2D/3D layout, and trainable QR/Cayley bases are constructor options.
 
 <p align="center">
-  <img src="docs/figures/graphical_abstract.png" alt="AMOR graphical abstract" width="900">
+  <img src="docs/figures/AMOR_graphical_abstract-1.png" alt="AMOR graphical abstract" width="900">
 </p>
 <p align="center"><em>Graphical abstract.</em></p>
 
@@ -268,7 +268,7 @@ Training schedules in the structured-grid scripts are AdamW $2\cdot10^{-3}$, wei
 If you use this code, please cite the paper and this repository. If you use a dataset, please also cite that dataset.
 
 ```bibtex
-@misc{voderholzer2026amor,
+@misc{voderholzervetter2026amor,
   author        = {Voderholzer, David and Vetter, Leonard and O'Leary-Roseberry, Thomas},
   title         = {{AMOR}: Adaptive Modal Operator Refinement for Operator Learning on Arbitrary Meshes and Irregular {3D} Geometries},
   year          = {2026},
@@ -277,13 +277,13 @@ If you use this code, please cite the paper and this repository. If you use a da
   primaryClass  = {cs.LG},
   doi           = {10.48550/arXiv.2610.37485}
 }
-@software{voderholzer2026amor_code,
-  author = {Voderholzer, David and Vetter, Leonard and O'Leary-Roseberry, Thomas},
+@software{voderholzervetter2026amor_code,
+  author = {Vetter, Leonard and Voderholzer, David and O'Leary-Roseberry, Thomas},
   title  = {Adaptive Modal Operator Refinement ({AMOR})},
   year   = {2026},
   url    = {https://github.com/leonardvetter/AMOR}
 }
-@dataset{voderholzer2026amor_data,
+@dataset{voderholzervetter2026amor_data,
   author    = {Voderholzer, David and Vetter, Leonard},
   title     = {{AMOR} Datasets},
   year      = {2026},
