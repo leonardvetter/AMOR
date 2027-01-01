@@ -27,13 +27,13 @@ Relative test errors in percent. AMOR, FNO, and PCANet on the structured two-dim
 
 | Dataset | Model | Rel. L¹ [%] | Rel. L² [%] |
 |---|---|---|---|
-| Nonlinear diffusion (ℓm, ℓf) = (0.5, 0.4) | AMOR | **0.50 ± 0.02** | **0.54 ± 0.02** |
+| Nonlinear diffusion (ℓ<sub>m</sub>, ℓ<sub>f</sub>) = (0.5, 0.4) | AMOR | **0.50 ± 0.02** | **0.54 ± 0.02** |
 | | FNO | 1.75 ± 0.10 | 1.73 ± 0.10 |
 | | PCANet | 14.26 ± 0.54 | 14.36 ± 0.52 |
-| Nonlinear diffusion (ℓm, ℓf) = (0.3, 0.2) | AMOR | **1.97 ± 0.09** | **2.07 ± 0.09** |
+| Nonlinear diffusion (ℓ<sub>m</sub>, ℓ<sub>f</sub>) = (0.3, 0.2) | AMOR | **1.97 ± 0.09** | **2.07 ± 0.09** |
 | | FNO | 4.27 ± 0.44 | 4.15 ± 0.42 |
 | | PCANet | 31.35 ± 0.76 | 31.90 ± 0.79 |
-| Nonlinear diffusion (ℓm, ℓf) = (0.15, 0.1) | AMOR | **10.87 ± 0.39** | **10.97 ± 0.37** |
+| Nonlinear diffusion (ℓ<sub>m</sub>, ℓ<sub>f</sub>) = (0.15, 0.1) | AMOR | **10.87 ± 0.39** | **10.97 ± 0.37** |
 | | FNO | 12.03 ± 0.85 | 11.16 ± 0.77 |
 | | PCANet | 57.05 ± 0.64 | 60.42 ± 0.96 |
 | Helmholtz (σ, ρ) = (0.1, 0.6) | AMOR | **1.70 ± 0.02** | **1.70 ± 0.02** |
