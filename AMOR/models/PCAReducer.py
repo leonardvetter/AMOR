@@ -559,6 +559,44 @@ def fit_random_init_basis(
     return rb
 
 
+def fit_fourier_basis(
+    samples: np.ndarray,
+    solution: np.ndarray,
+    modes,
+) -> PCAReducerMultiChannel:
+    """Real Fourier basis (bases/fourier.py) on the spatial grid, shared by input and output.
+
+    The rows are single-component spatial fields (length n*m), so AMOR lifts all input channels
+    pointwise and acts on every hidden channel with the same basis. The offsets are zero. The pair
+    structure is stored on both sides as ``fourier_pairs_`` / ``fourier_real_`` for the 'complex'
+    mode coupling.
+    """
+    from .bases.fourier import fourier_rows
+
+    if samples.ndim != 4:
+        raise ValueError(f"Expected samples (S, C_in, N, M), got {samples.shape}")
+    if solution.ndim == 3:
+        solution = solution[:, None, :, :]
+    num_samples, c_in, n, m = samples.shape
+    if solution.ndim != 4 or tuple(solution.shape[2:]) != (n, m):
+        raise ValueError(f"Expected solution (S, C_out, {n}, {m}), got {solution.shape}")
+    rb = PCAReducerMultiChannel()
+    rb.n_channels = c_in
+    rb.out_channels = int(solution.shape[1])
+    rb.shape_ = (n, m)
+    rb.output_shape_ = (rb.out_channels, n, m)
+    rows, pairs, real, wave = fourier_rows((n, m), modes)
+    zero = np.zeros(n * m, dtype=np.float64)
+    for side in ("pca_in", "pca_out"):
+        pca = _pca_like_from_rows(zero, rows, num_samples)
+        pca.fourier_pairs_ = pairs
+        pca.fourier_real_ = real
+        pca.fourier_wave_ = wave
+        setattr(rb, side, pca)
+    rb.basis_type = "fourier"
+    return rb
+
+
 def fit_dmd_hybrid_basis(
     samples: np.ndarray,
     solution: np.ndarray,

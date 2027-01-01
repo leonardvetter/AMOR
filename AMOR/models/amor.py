@@ -143,12 +143,14 @@ class ReducedBasisBlock(nn.Module):
         shared_fixed_basis: Optional["SharedFixedPCABasis"] = None,
         mass: bool = False,
         mode_coupling: str = "dense",
+        block_norm: Optional[str] = None,
     ):
         super().__init__()
 
-        if mode_coupling not in ("dense", "diagonal"):
-            raise ValueError(f"mode_coupling must be 'dense' or 'diagonal', got {mode_coupling!r}")
+        if mode_coupling not in ("dense", "diagonal", "complex"):
+            raise ValueError(f"mode_coupling must be 'dense', 'diagonal' or 'complex', got {mode_coupling!r}")
         self.mode_coupling = mode_coupling
+        self._factorized_option = use_factorized_weights
         if rb.pca_in is None or rb.pca_out is None:
             raise ValueError("PCAReducer must be fitted before creating blocks")
         if rb.shape_ is None or rb.n_channels is None:
@@ -211,6 +213,8 @@ class ReducedBasisBlock(nn.Module):
 
         # Validate k values against available PCA components
         self._validate_k_values(rb, k_in, k_out)
+        if mode_coupling == "complex":
+            self._setup_complex_pairs(rb, k_in, k_out)
 
         # Shared fixed bases: reference one global copy per PCA side instead of
         # per-block buffers (~5x less GPU memory across the 5 blocks). Stored via
@@ -302,6 +306,15 @@ class ReducedBasisBlock(nn.Module):
         # Regularization layers
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
         self.bn = nn.BatchNorm1d(self.decoder_dim) if use_batch_norm else nn.Identity()
+        # Optional normalization of the block output over channels x space
+        if block_norm is None:
+            self.out_norm = None
+        elif block_norm == "group":
+            # Largest divisor of width not above 8 groups (FNO_model.FNOBlock2d, commit dff92eb)
+            groups = next(g for g in range(min(8, self.width), 0, -1) if self.width % g == 0)
+            self.out_norm = nn.GroupNorm(num_groups=groups, num_channels=self.width)
+        else:
+            raise ValueError(f"block_norm must be None or 'group', got {block_norm!r}")
 
         # Apply weight initialization
         self._init_weights()
@@ -309,6 +322,37 @@ class ReducedBasisBlock(nn.Module):
     def to(self, *args, **kwargs):
         """Move module and fixed PCA bases together (encode/decode GEMM on-device)."""
         return super().to(*args, **kwargs)
+
+    def _setup_complex_pairs(self, rb, k_in: int, k_out: int) -> None:
+        """Pair structure of a Fourier basis (fit_fourier_basis) for the 'complex' coupling.
+
+        Encoder and decoder must use the same rows; every retained mode must be a real mode
+        or one row of a retained (cos, sin) pair.
+        """
+        enc = rb.pca_in if self.use_input_basis_for_encoder else rb.pca_out
+        dec = rb.pca_in if self.use_input_basis_for_decoder else rb.pca_out
+        if k_in != k_out:
+            raise ValueError(f"complex mode coupling needs k_in == k_out, got {k_in}, {k_out}")
+        for side in (enc, dec):
+            if not hasattr(side, "fourier_pairs_"):
+                raise ValueError("complex mode coupling needs a Fourier basis (fit_fourier_basis)")
+        if enc is not dec and not (
+            np.array_equal(enc.components_[:k_in], dec.components_[:k_in])
+            and np.array_equal(enc.fourier_pairs_, dec.fourier_pairs_)
+        ):
+            raise ValueError("complex mode coupling needs identical encoder and decoder Fourier rows")
+        pairs = np.asarray(enc.fourier_pairs_, dtype=np.int64).reshape(-1, 2)
+        real = np.asarray(enc.fourier_real_, dtype=np.int64).reshape(-1)
+        pairs = pairs[(pairs < k_in).all(axis=1)]
+        real = real[real < k_in]
+        used = np.concatenate([real, pairs.reshape(-1)])
+        if np.sort(used).tolist() != list(range(k_in)):
+            raise ValueError(f"k = {k_in} splits a (cos, sin) pair of the Fourier basis")
+        perm = np.concatenate([real, pairs[:, 0], pairs[:, 1]])
+        self.register_buffer("complex_real_idx", torch.from_numpy(real))
+        self.register_buffer("complex_cos_idx", torch.from_numpy(pairs[:, 0].copy()))
+        self.register_buffer("complex_sin_idx", torch.from_numpy(pairs[:, 1].copy()))
+        self.register_buffer("complex_inverse_perm", torch.from_numpy(np.argsort(perm)))
 
     def _validate_k_values(self, rb, k_in: int, k_out: int) -> None:
         """Validate k against the PCA side each encoder/decoder actually uses."""
@@ -386,7 +430,18 @@ class ReducedBasisBlock(nn.Module):
             should_use_factorized = (self.encoder_dim * self.decoder_dim) > self.use_factorized_weights_auto_threshold
             self.use_factorized_weights = should_use_factorized
         
-        if self.mode_coupling == "diagonal":
+        if self.mode_coupling == "complex":
+            # One real width x width matrix per self-conjugate mode; per (cos, sin) pair the real and
+            # imaginary part of one complex width x width matrix (no factorization).
+            if self._factorized_option is True:
+                raise ValueError("complex mode coupling has no factorized form; use use_factorized_weights=False")
+            self.use_factorized_weights = False
+            scale = 1.0 / (self.width ** 2)
+            n_real, n_pairs = int(self.complex_real_idx.numel()), int(self.complex_cos_idx.numel())
+            self.weight_real = nn.Parameter(torch.randn(n_real, self.width, self.width) * scale)
+            self.weight_re = nn.Parameter(torch.randn(n_pairs, self.width, self.width) * scale)
+            self.weight_im = nn.Parameter(torch.randn(n_pairs, self.width, self.width) * scale)
+        elif self.mode_coupling == "diagonal":
             if self.encoder_dim != self.decoder_dim:
                 raise ValueError(
                     f"diagonal mode coupling needs encoder_dim == decoder_dim, got {self.encoder_dim}, {self.decoder_dim}"
@@ -549,6 +604,15 @@ class ReducedBasisBlock(nn.Module):
         Returns:
             Transformed coefficients of shape (B, width, decoder_dim)
         """
+        if self.mode_coupling == "complex":
+            # Per pair (a, b) -> (A a - B b, B a + A b), i.e. (a + ib) -> (A + iB)(a + ib).
+            zr = z.index_select(2, self.complex_real_idx)
+            za = z.index_select(2, self.complex_cos_idx)
+            zb = z.index_select(2, self.complex_sin_idx)
+            out_r = torch.einsum("bik,kio->bok", zr, self.weight_real)
+            out_a = torch.einsum("bik,kio->bok", za, self.weight_re) - torch.einsum("bik,kio->bok", zb, self.weight_im)
+            out_b = torch.einsum("bik,kio->bok", za, self.weight_im) + torch.einsum("bik,kio->bok", zb, self.weight_re)
+            return torch.cat([out_r, out_a, out_b], dim=2).index_select(2, self.complex_inverse_perm)
         if self.mode_coupling == "diagonal":
             if not self.use_factorized_weights:
                 return torch.einsum("bwi,woi->boi", z, self.weight)
@@ -629,6 +693,8 @@ class ReducedBasisBlock(nn.Module):
 
         # 6. Add the 1x1 skip in spatial chunks so the full skip tensor is never allocated.
         self._add_skip_inplace(y, x)
+        if self.out_norm is not None:
+            y = self.out_norm(y)
         return y
 
     def _add_skip_inplace(self, y: torch.Tensor, x: torch.Tensor) -> None:
@@ -704,6 +770,21 @@ class AMOR(nn.Module):
             (coefficient i to coefficient i; requires k_in == k_out)
         gated: If True, each block output is scaled by a learnable scalar gate
             before the activation; if False, the gate is the identity
+        trainable_basis_init: Initial rows of trainable bases: 'pca' (the fitted
+            PCA modes) or 'random' (Gaussian rows, orthonormalized in the forward
+            pass); the offsets are the PCA means in both cases
+        use_basis_offsets: If False, the basis offsets (reference means subtracted in
+            encode and added in decode) are zero in every block
+        final_block_activation: If False, the last nonlocal block omits its activation
+        coordinate_mode: With use_coordinates, 'add' adds a 1x1 embedding of the
+            coordinates to the input channels; 'concat' appends the grid coordinates
+            (linspace(0, 1) per axis) as extra lifting input channels (spatial-field
+            bases on native grids only)
+        projection_width: Hidden channels of the pointwise projection
+            (proj1 / proj2); None uses width
+        use_global_skip: If False, the gated 1x1 input-to-output skip is omitted
+        block_norm: None, or 'group' for a GroupNorm of every block output (after the
+            1x1 skip, before the gate and the activation)
     
     Shape:
         - Input: (B, C_in, N, M) where C_in is number of input channels
@@ -751,6 +832,13 @@ class AMOR(nn.Module):
         film_in_dim: int = 1,
         mode_coupling: str = "dense",
         gated: bool = True,
+        trainable_basis_init: str = "pca",
+        use_basis_offsets: bool = True,
+        final_block_activation: bool = True,
+        coordinate_mode: str = "add",
+        projection_width: Optional[int] = None,
+        use_global_skip: bool = True,
+        block_norm: Optional[str] = None,
     ):
         super().__init__()
         
@@ -789,8 +877,13 @@ class AMOR(nn.Module):
         if trainable_basis:
             if add_constant_mode:
                 raise ValueError("trainable_basis incompatible with add_constant_mode")
-            enc_init = rb.pca_in.components_[:k_in].astype(np.float32)
-            dec_init = rb.pca_out.components_[:k_out].astype(np.float32)
+            if trainable_basis_init == "pca":
+                enc_init = rb.pca_in.components_[:k_in].astype(np.float32)
+                dec_init = rb.pca_out.components_[:k_out].astype(np.float32)
+            elif trainable_basis_init == "random":
+                enc_init = dec_init = None
+            else:
+                raise ValueError(f"trainable_basis_init must be 'pca' or 'random', got {trainable_basis_init!r}")
             basis_dim_in = self.spatial_size if self.spatial_field else self.D_in
             basis_dim_out = self.spatial_size if self.spatial_field else self.D_out
             enc_mass = rb.encoder_mass_diag(use_input_basis=True, dim=basis_dim_in) if self.mass else None
@@ -844,13 +937,21 @@ class AMOR(nn.Module):
         self.use_skip_connections = use_skip_connections
         self.use_batch_norm = use_batch_norm
         self.use_coordinates = use_coordinates
+        if coordinate_mode not in ("add", "concat"):
+            raise ValueError(f"coordinate_mode must be 'add' or 'concat', got {coordinate_mode!r}")
+        self.coordinate_mode = coordinate_mode
+        self._concat_coordinates = bool(use_coordinates and coordinate_mode == "concat")
+        if self._concat_coordinates and (not self.spatial_field or use_film_conditioning):
+            raise ValueError("coordinate_mode='concat' needs spatial-field bases and no FiLM conditioning")
+        self.final_block_activation = bool(final_block_activation)
+        self.use_global_skip = bool(use_global_skip)
         self.use_film_conditioning = use_film_conditioning
         # FiLM modulates the lifted (B, width, D) latent, and M-weighted encode works
         # on the flat D-dim layout, so both use the flat path. The two paths are
         # numerically equivalent; they differ only in the rank of the skip weights.
         self._native_grid_forward = not use_film_conditioning and not self.mass and (
             self.spatial_ndim >= 3
-            or (self.spatial_ndim == 2 and not self.use_coordinates)
+            or (self.spatial_ndim == 2 and (not self.use_coordinates or self._concat_coordinates))
         )
         self.add_constant_mode = add_constant_mode
         # Handle auto mode for factorized weights
@@ -862,28 +963,30 @@ class AMOR(nn.Module):
             self.use_factorized_weights_auto_threshold = use_factorized_weights_auto_threshold
 
         # Optional coordinate embedding
-        if self.use_coordinates:
+        if self.use_coordinates and not self._concat_coordinates:
             self.coord_embed = nn.Conv2d(2, self.C_in, kernel_size=1)
         else:
             self.coord_embed = None
 
+        lift_in = self.C_in + (self.spatial_ndim if self._concat_coordinates else 0)
+        proj_w = int(projection_width) if projection_width is not None else width
         if self.spatial_field:
             if self.spatial_ndim == 3:
-                self.lift = nn.Conv3d(self.C_in, width, kernel_size=1)
-                self.proj1 = nn.Conv3d(width, width, kernel_size=1)
-                self.proj2 = nn.Conv3d(width, self.C_out, kernel_size=1)
-            elif self.spatial_ndim == 2 and not self.use_coordinates:
-                self.lift = nn.Conv2d(self.C_in, width, kernel_size=1)
-                self.proj1 = nn.Conv2d(width, width, kernel_size=1)
-                self.proj2 = nn.Conv2d(width, self.C_out, kernel_size=1)
+                self.lift = nn.Conv3d(lift_in, width, kernel_size=1)
+                self.proj1 = nn.Conv3d(width, proj_w, kernel_size=1)
+                self.proj2 = nn.Conv3d(proj_w, self.C_out, kernel_size=1)
+            elif self.spatial_ndim == 2 and (not self.use_coordinates or self._concat_coordinates):
+                self.lift = nn.Conv2d(lift_in, width, kernel_size=1)
+                self.proj1 = nn.Conv2d(width, proj_w, kernel_size=1)
+                self.proj2 = nn.Conv2d(proj_w, self.C_out, kernel_size=1)
             else:
-                self.lift = nn.Conv1d(self.C_in, width, kernel_size=1)
-                self.proj1 = nn.Conv1d(width, width, kernel_size=1)
-                self.proj2 = nn.Conv1d(width, self.C_out, kernel_size=1)
+                self.lift = nn.Conv1d(lift_in, width, kernel_size=1)
+                self.proj1 = nn.Conv1d(width, proj_w, kernel_size=1)
+                self.proj2 = nn.Conv1d(proj_w, self.C_out, kernel_size=1)
         else:
             self.lift = nn.Conv1d(1, width, kernel_size=1)
-            self.proj1 = nn.Conv1d(width, width, kernel_size=1)
-            self.proj2 = nn.Conv1d(width, 1, kernel_size=1)
+            self.proj1 = nn.Conv1d(width, proj_w, kernel_size=1)
+            self.proj2 = nn.Conv1d(proj_w, 1, kernel_size=1)
 
         block_kw = dict(
             dropout=dropout,
@@ -896,6 +999,7 @@ class AMOR(nn.Module):
             shared_fixed_basis=self.shared_fixed_basis,
             mass=self.mass,
             mode_coupling=mode_coupling,
+            block_norm=block_norm,
         )
         self.mode_coupling = mode_coupling
         self.gated = bool(gated)
@@ -976,11 +1080,15 @@ class AMOR(nn.Module):
                 self.gates.append(block_gate())
 
         # Global skip: Conv1d on flattened native grids; Conv2d only for legacy 2D+coords
-        if self._native_grid_forward:
+        if not self.use_global_skip:
+            self.global_skip_proj = None
+            self.global_skip_gate = None
+        elif self._native_grid_forward:
             self.global_skip_proj = nn.Conv1d(self.C_in, self.C_out, kernel_size=1)
+            self.global_skip_gate = ScalarGate(init=init_scale)
         else:
             self.global_skip_proj = nn.Conv2d(self.C_in, self.C_out, kernel_size=1)
-        self.global_skip_gate = ScalarGate(init=init_scale)
+            self.global_skip_gate = ScalarGate(init=init_scale)
 
         # Activation function
         self.act = nn.GELU()
@@ -994,6 +1102,18 @@ class AMOR(nn.Module):
             )
         else:
             self.film_mlp = None
+        if not use_basis_offsets:
+            self._zero_basis_offsets()
+
+    def _zero_basis_offsets(self) -> None:
+        """Set every basis offset (encoder / decoder reference field) to zero."""
+        holders = [m for m in self.modules() if isinstance(m, (ReducedBasisBlock, SharedFixedPCABasis))]
+        holders += [m for m in self.modules() if hasattr(m, "mean") and isinstance(getattr(m, "mean"), torch.Tensor)
+                    and "mean" in dict(m.named_buffers(recurse=False))]
+        for m in holders:
+            for name, buf in m.named_buffers(recurse=False):
+                if name in ("in_mean", "out_mean", "enc_mean", "dec_mean", "mean"):
+                    buf.zero_()
 
     def to(self, *args, **kwargs):
         return super().to(*args, **kwargs)
@@ -1031,6 +1151,8 @@ class AMOR(nn.Module):
         return torch.cat([xs, ys], dim=1)
 
     def _apply_global_skip(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.use_global_skip:
+            return 0.0
         if self._native_grid_forward:
             b = x.shape[0]
             flat = x.reshape(b, self.C_in, self.spatial_size)
@@ -1053,7 +1175,7 @@ class AMOR(nn.Module):
             raise ValueError(f"Expected {self.C_in} input channels, got {c}")
         if spatial != self.spatial_shape:
             raise ValueError(f"Expected spatial dims {self.spatial_shape}, got {spatial}")
-        if self.use_coordinates:
+        if self.use_coordinates and not self._concat_coordinates:
             raise NotImplementedError(
                 f"use_coordinates not supported for native {self.spatial_ndim}D grids"
             )
@@ -1061,6 +1183,10 @@ class AMOR(nn.Module):
         x_flat = x.reshape(b, self.D_in)
         if self.spatial_field:
             xw = x_flat.reshape(b, self.C_in, *self.spatial_shape)
+            if self._concat_coordinates:
+                axes = [torch.linspace(0, 1, n, device=x.device, dtype=x.dtype) for n in self.spatial_shape]
+                grid = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=0)
+                xw = torch.cat([xw, grid.unsqueeze(0).expand(b, *grid.shape)], dim=1)
             h = self.lift(xw)
             h = h.reshape(b, self.width, self.spatial_size)
             h = self._forward_blocks(h)
@@ -1145,20 +1271,28 @@ class AMOR(nn.Module):
 
         return y
 
-    def _block_out(self, block, gate, h, film_cond):
-        return self._apply_film(self.act(gate(block(h))), film_cond)
+    def _block_out(self, block, gate, h, film_cond, activate: bool = True):
+        out = gate(block(h))
+        return self._apply_film(self.act(out) if activate else out, film_cond)
 
     def _run_block(self, block, gate, h, film_cond, recompute: bool = False):
         del recompute
+        activate = self.final_block_activation or block is not self._last_block()
         import os
         # Gradient checkpointing per block is opt-in (AMOR_BLOCK_CHECKPOINT=1).
         checkpoint_blocks = os.environ.get("AMOR_BLOCK_CHECKPOINT", "0") != "0"
         if self.training and h.is_cuda and checkpoint_blocks:
             import torch.utils.checkpoint as ckpt
             return ckpt.checkpoint(
-                self._block_out, block, gate, h, film_cond, use_reentrant=False
+                self._block_out, block, gate, h, film_cond, activate, use_reentrant=False
             )
-        return self._block_out(block, gate, h, film_cond)
+        return self._block_out(block, gate, h, film_cond, activate)
+
+    def _last_block(self):
+        """The last nonlocal block of the forward pass."""
+        if len(self.blocks) > 0:
+            return self.blocks[-1]
+        return self.block1
 
     def _forward_blocks(
         self, h: torch.Tensor, film_cond: Optional[torch.Tensor] = None

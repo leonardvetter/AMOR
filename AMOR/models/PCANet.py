@@ -4,7 +4,7 @@
 import numpy as np
 import torch
 import torch.nn as nn
-from typing import Optional
+from typing import Optional, Sequence
 from .PCAReducer import PCAReducerMultiChannel
 
 
@@ -28,7 +28,18 @@ class PCANet(nn.Module):
         depth: int = 3,
         dropout: float = 0.0,
         init_scale: float = 0.1,
+        hidden_sizes: Optional[Sequence[int]] = None,
+        activation: str = "relu",
+        init: str = "xavier",
+        standardize_coefficients: bool = False,
     ):
+        """hidden_sizes overrides (hidden, depth) by explicit hidden-layer widths
+        (empty: a single linear map). activation: 'relu' or 'selu'. init:
+        'xavier' (Xavier-normal weights with gain init_scale), 'he' (Kaiming-normal
+        weights for ReLU), or 'torch' (PyTorch default of nn.Linear); biases are
+        zero except for 'torch'. standardize_coefficients divides the input PCA
+        coefficients and the network output by the square roots of the training
+        explained variances of the respective modes."""
         super().__init__()
         
         # Validate PCAReducer
@@ -68,23 +79,36 @@ class PCANet(nn.Module):
         self.register_buffer("dec_components", torch.from_numpy(dec_components))  # (k_out, D_out)
         self.register_buffer("dec_mean", torch.from_numpy(dec_mean))  # (D_out,)
         
+        self.standardize_coefficients = bool(standardize_coefficients)
+        if self.standardize_coefficients:
+            sd_in = np.sqrt(np.asarray(rb.pca_in.explained_variance_[:k_in], dtype=np.float64))
+            sd_out = np.sqrt(np.asarray(rb.pca_out.explained_variance_[:k_out], dtype=np.float64))
+            self.register_buffer("coef_scale_in", torch.from_numpy(sd_in.astype(np.float32)))
+            self.register_buffer("coef_scale_out", torch.from_numpy(sd_out.astype(np.float32)))
+
         # MLP in coefficient space
+        act = {"relu": nn.ReLU, "selu": nn.SELU}[activation]
+        sizes = [hidden] * depth if hidden_sizes is None else [int(h) for h in hidden_sizes]
         layers = []
-        layers.append(nn.Linear(k_in, hidden))
-        layers.append(nn.ReLU())
-        if dropout > 0:
-            layers.append(nn.Dropout(dropout))
-        
-        for _ in range(depth - 1):
-            layers.append(nn.Linear(hidden, hidden))
-            layers.append(nn.ReLU())
+        prev = k_in
+        for h in sizes:
+            layers.append(nn.Linear(prev, h))
+            layers.append(act())
             if dropout > 0:
                 layers.append(nn.Dropout(dropout))
-        
-        layers.append(nn.Linear(hidden, k_out))
+            prev = h
+        layers.append(nn.Linear(prev, k_out))
         self.mlp = nn.Sequential(*layers)
-        
-        self._init_weights(init_scale)
+
+        if init == "xavier":
+            self._init_weights(init_scale)
+        elif init == "he":
+            for m in self.mlp:
+                if isinstance(m, nn.Linear):
+                    nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
+                    nn.init.zeros_(m.bias)
+        elif init != "torch":
+            raise ValueError(f"init must be 'xavier', 'he' or 'torch', got {init!r}")
     
     def _init_weights(self, init_scale: float):
         """Initialize weights with small scale."""
@@ -120,9 +144,13 @@ class PCANet(nn.Module):
         
         # Encode to PCA coefficients
         z_in = self.encode(x_flat)  # (B, k_in)
-        
+        if self.standardize_coefficients:
+            z_in = z_in / self.coef_scale_in
+
         # Apply MLP in coefficient space
         z_out = self.mlp(z_in)  # (B, k_out)
+        if self.standardize_coefficients:
+            z_out = z_out * self.coef_scale_out
         
         # Decode back to function space
         y_flat = self.decode(z_out)  # (B, D_out)
