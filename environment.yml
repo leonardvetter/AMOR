@@ -1,25 +1,25 @@
-name: multilayer-RBNO_env
+name: amor
 channels:
   - conda-forge
-  - pytorch # PyTorch's channel for better package resolution
+  - pytorch
   - defaults
 dependencies:
   - python=3.12
-  - pytorch=2.7.1 
+  - pytorch=2.7.1
   - numpy
   - scipy
   - pandas
   - matplotlib
-  - seaborn
-  - jupyterlab
-  - ipykernel
   - tqdm
-  - stable-baselines3
-  - torchvision
-  - wandb
   - scikit-learn
   - einops
   - fenics-dolfin
   - jax
   - jaxtyping
-  
+  - pip
+  - pip:
+      - meshio
+      - gmsh
+      - FiPy
+      # 3D FNO baseline (FlowBench / elastostatics):
+      - neuraloperator
